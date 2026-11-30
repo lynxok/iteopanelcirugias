@@ -21,6 +21,7 @@ import os
 import re
 import json
 import time
+import random
 import unicodedata
 from datetime import datetime
 from playwright.sync_api import sync_playwright
@@ -132,6 +133,16 @@ def log(msg: str):
                 f.write(f"[{datetime.now().strftime('%H:%M:%S')}] {line}\n")
         except Exception:
             pass
+
+
+def _human_pause(page, min_ms: int = 250, max_ms: int = 750):
+    """Sleeps a randomized human-like interval between UI interactions."""
+    page.wait_for_timeout(random.randint(min_ms, max_ms))
+
+
+def _jitter_ms(base_ms: int, spread_ms: int = 350) -> int:
+    """Adds non-deterministic jitter to fixed post-action waits."""
+    return base_ms + random.randint(0, spread_ms)
 
 def normalize_str(s: str) -> str:
     if not s:
@@ -908,8 +919,11 @@ def _login_globalapp(page, user_email: str, user_password: str, diagnostics: dic
             pass
 
     log("Iniciando sesión en https://er.globalapp.ar/login ...")
+    _human_pause(page, 300, 800)
     page.get_by_role("textbox", name="Ingrese su usuario").fill(user_email)
+    _human_pause(page, 250, 650)
     page.locator("input[type=\"password\"]").fill(user_password)
+    _human_pause(page, 300, 750)
     page.get_by_role("button", name="Ingresar").click()
 
     # Wait up to 15s for either navigation links to appear or a login error to surface
@@ -1015,21 +1029,22 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
     log(f"[Arco en C] Buscando internación para DNI {dni} ({patient_name}) en Globalapp (triggerPac: {trigger_pac})...")
     try:
         # 1. Navegar al módulo Internaciones
+        _human_pause(page, 250, 650)
         page.get_by_role("link", name="Internaciones").click()
-        page.wait_for_timeout(1800)
+        page.wait_for_timeout(_jitter_ms(1700, 600))
         page.get_by_role("button", name="Abrir").first.click()
-        page.wait_for_timeout(2500)
+        page.wait_for_timeout(_jitter_ms(2300, 600))
 
         # 2. Configurar filtro de búsqueda por "Nro. Documento"
         try:
             combos = page.locator("[id^='vs'][id$='__combobox']")
             if combos.count() > 0:
                 combos.first.click()
-                page.wait_for_timeout(400)
+                _human_pause(page, 300, 650)
                 doc_opt = page.get_by_role("option", name="Nro. Documento")
                 if doc_opt.count() > 0:
                     doc_opt.first.click()
-                    page.wait_for_timeout(400)
+                    _human_pause(page, 300, 650)
         except Exception as e:
             log(f"[Arco en C] Aviso seleccionando selector Nro. Documento: {e}")
 
@@ -1042,11 +1057,12 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
             return {"success": False, "error": "No se encontró el buscador de internaciones."}
 
         search_box.click()
+        _human_pause(page, 200, 500)
         search_box.fill(dni)
-        page.wait_for_timeout(300)
+        _human_pause(page, 250, 650)
 
         page.get_by_role("button", name=re.compile(r"Buscar")).click()
-        page.wait_for_timeout(3000)
+        page.wait_for_timeout(_jitter_ms(2800, 700))
 
         # 4. DOBLE CHEQUEO ESTRICTO DE LA FILA EN LA GRILLA (DNI EXACTO + NOMBRE)
         rows = page.locator("[role='row'], tbody tr, .vs-table--tbody-table tbody tr, tr")
@@ -1178,29 +1194,34 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
             page.wait_for_timeout(500)
 
         # Pulsar botón Agregar (renglón)
+        _human_pause(page, 300, 700)
         page.get_by_role("button", name="Agregar", exact=True).click()
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(_jitter_ms(1100, 450))
 
         # Pulsar Guardar
+        _human_pause(page, 300, 700)
         page.get_by_role("button", name="Guardar").click()
-        page.wait_for_timeout(2500)
+        page.wait_for_timeout(_jitter_ms(2300, 600))
 
         # 7. Seleccionar fila 340907 y presionar PAC ÚNICAMENTE si trigger_pac es True (disparado desde checkbox)
         if trigger_pac:
             cell_340907 = page.get_by_role("gridcell", name="340907")
             if cell_340907.count() > 0:
+                _human_pause(page, 250, 600)
                 cell_340907.first.click()
-                page.wait_for_timeout(800)
+                page.wait_for_timeout(_jitter_ms(700, 400))
 
             pac_btn = page.get_by_role("button", name=re.compile(r"PAC"))
             if pac_btn.count() > 0:
                 log("[Arco en C] Pulsando botón PAC a solicitud del checkbox en vivo...")
+                _human_pause(page, 250, 600)
                 pac_btn.first.click()
-                page.wait_for_timeout(1200)
+                page.wait_for_timeout(_jitter_ms(1100, 450))
                 confirm_btn = page.get_by_role("button", name=re.compile(r"Aceptar|Confirmar|S[íi]", re.I))
                 if confirm_btn.count() > 0 and confirm_btn.first.is_visible():
+                    _human_pause(page, 200, 500)
                     confirm_btn.first.click()
-                    page.wait_for_timeout(800)
+                    page.wait_for_timeout(_jitter_ms(700, 350))
         else:
             log("[Arco en C] Práctica 340907 cargada con éxito. NO se pulsa PAC (guardado de ficha técnica).")
 
@@ -1250,21 +1271,22 @@ def revert_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = N
     log(f"[Arco en C Revert] Buscando internación para DNI {dni} ({patient_name}) para eliminar práctica 340907...")
     try:
         # 1. Navegar a Internaciones
+        _human_pause(page, 250, 650)
         page.get_by_role("link", name="Internaciones").click()
-        page.wait_for_timeout(1800)
+        page.wait_for_timeout(_jitter_ms(1700, 600))
         page.get_by_role("button", name="Abrir").first.click()
-        page.wait_for_timeout(2500)
+        page.wait_for_timeout(_jitter_ms(2300, 600))
 
         # 2. Selector Nro. Documento
         try:
             combos = page.locator("[id^='vs'][id$='__combobox']")
             if combos.count() > 0:
                 combos.first.click()
-                page.wait_for_timeout(400)
+                _human_pause(page, 300, 650)
                 doc_opt = page.get_by_role("option", name="Nro. Documento")
                 if doc_opt.count() > 0:
                     doc_opt.first.click()
-                    page.wait_for_timeout(400)
+                    _human_pause(page, 300, 650)
         except Exception as e:
             log(f"[Arco en C Revert] Aviso selector Nro. Documento: {e}")
 
@@ -1277,10 +1299,11 @@ def revert_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = N
             return {"success": False, "error": "No se encontró el buscador de internaciones."}
 
         search_box.click()
+        _human_pause(page, 200, 500)
         search_box.fill(dni)
-        page.wait_for_timeout(300)
+        _human_pause(page, 250, 600)
         search_box.press("Enter")
-        page.wait_for_timeout(2500)
+        page.wait_for_timeout(_jitter_ms(2300, 600))
 
         # 4. DOBLE CHEQUEO ESTRICTO EN REVERSIÓN (DNI EXACTO + NOMBRE)
         rows = page.locator("[role='row'], tbody tr, .vs-table--tbody-table tbody tr, tr")
@@ -1378,6 +1401,33 @@ def revert_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = N
             "url": artifacts.get("url"),
         }
 
+def _launch_persistent_context(p, profile_base_dir: str, show_browser: bool):
+    """Launches a persistent context preferring real Chrome/Edge before Playwright Chromium."""
+    last_err = None
+    for channel in ("chrome", "msedge", None):
+        suffix = f"_{channel}" if channel else ""
+        profile_dir = os.path.join(profile_base_dir, f"globalapp_profile{suffix}")
+        os.makedirs(profile_dir, exist_ok=True)
+        kwargs = {
+            "user_data_dir": profile_dir,
+            "headless": not show_browser,
+            "viewport": {"width": 1440, "height": 900},
+            "locale": "es-AR",
+            "timezone_id": "America/Argentina/Buenos_Aires",
+            "args": ["--disable-blink-features=AutomationControlled"],
+        }
+        if channel:
+            kwargs["channel"] = channel
+        try:
+            ctx = p.chromium.launch_persistent_context(**kwargs)
+            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
+            log(f"Navegador iniciado con perfil persistente (canal: {channel or 'chromium'}).")
+            return ctx
+        except Exception as e:
+            last_err = e
+    raise last_err
+
+
 def run_sync(payload: dict):
     user_email = os.environ.get("GLOBALAPP_USER", "quirofano@correo.com")
     user_password = os.environ.get("GLOBALAPP_PASSWORD", "12345678")
@@ -1394,16 +1444,11 @@ def run_sync(payload: dict):
     started_at = time.monotonic()
 
     profile_base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    profile_dir = os.path.join(profile_base, "PanelCirugias", "globalapp_profile")
-    os.makedirs(profile_dir, exist_ok=True)
+    profile_base_dir = os.path.join(profile_base, "PanelCirugias")
+    os.makedirs(profile_base_dir, exist_ok=True)
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=profile_dir,
-            headless=not show_browser,
-            viewport={"width": 1440, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        context = _launch_persistent_context(p, profile_base_dir, show_browser)
         page = context.pages[0] if context.pages else context.new_page()
         diagnostics = _attach_diagnostics(page)
 
@@ -1427,10 +1472,11 @@ def run_sync(payload: dict):
             else:
                 # Flujo normal de Quirófanos
                 log("Ingresando al módulo Quirofanos...")
+                _human_pause(page, 250, 650)
                 page.get_by_role("link", name="Quirofanos").click()
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(_jitter_ms(1800, 600))
                 page.get_by_role("button", name="Abrir").nth(1).click()
-                page.wait_for_timeout(2500)
+                page.wait_for_timeout(_jitter_ms(2300, 600))
 
                 # Always check if the surgery already exists for this patient + date to avoid duplicates
                 exists = find_existing_surgery_in_globalapp(page, dni, patient_name, surgery_date, specialty)
