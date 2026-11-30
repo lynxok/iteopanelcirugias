@@ -1402,26 +1402,45 @@ def revert_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = N
         }
 
 def _launch_persistent_context(p, profile_base_dir: str, show_browser: bool):
-    """Launches a persistent context preferring real Chrome/Edge before Playwright Chromium."""
+    """Launches a persistent headed context (minimized unless show_browser=True) preferring real Chrome/Edge."""
     last_err = None
+    launch_args = ["--disable-blink-features=AutomationControlled"]
+    if not show_browser:
+        launch_args.extend([
+            "--start-minimized",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+        ])
+
     for channel in ("chrome", "msedge", None):
         suffix = f"_{channel}" if channel else ""
         profile_dir = os.path.join(profile_base_dir, f"globalapp_profile{suffix}")
         os.makedirs(profile_dir, exist_ok=True)
         kwargs = {
             "user_data_dir": profile_dir,
-            "headless": not show_browser,
+            "headless": False,
             "viewport": {"width": 1440, "height": 900},
             "locale": "es-AR",
             "timezone_id": "America/Argentina/Buenos_Aires",
-            "args": ["--disable-blink-features=AutomationControlled"],
+            "args": launch_args,
         }
         if channel:
             kwargs["channel"] = channel
         try:
             ctx = p.chromium.launch_persistent_context(**kwargs)
             ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
-            log(f"Navegador iniciado con perfil persistente (canal: {channel or 'chromium'}).")
+            if not show_browser:
+                try:
+                    p0 = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    cdp = ctx.new_cdp_session(p0)
+                    win = cdp.send("Browser.getWindowForTarget")
+                    cdp.send("Browser.setWindowBounds", {
+                        "windowId": win["windowId"],
+                        "bounds": {"windowState": "minimized"},
+                    })
+                except Exception:
+                    pass
+            log(f"Navegador iniciado con perfil persistente (canal: {channel or 'chromium'}, minimizado={not show_browser}).")
             return ctx
         except Exception as e:
             last_err = e
