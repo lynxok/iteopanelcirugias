@@ -154,10 +154,69 @@ function toArgentinaUtcIso(dateStr: string, timeStr: string): string {
   return dt.toISOString();
 }
 
+async function readPersistedCookie(): Promise<string | null> {
+  const sbUrl = Deno.env.get("SUPABASE_URL");
+  const sbKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!sbUrl || !sbKey) return null;
+  try {
+    const resp = await fetch(`${sbUrl}/rest/v1/globalapp_bridge_status?id=eq.cloud_session&select=host_info,last_seen`, {
+      headers: {
+        apikey: sbKey,
+        Authorization: `Bearer ${sbKey}`,
+        "Accept-Profile": "quirofano",
+      },
+    });
+    if (!resp.ok) return null;
+    const rows = await resp.json();
+    const row = Array.isArray(rows) ? rows[0] : null;
+    if (!row?.host_info || !row?.last_seen) return null;
+    const ageMs = Date.now() - new Date(row.last_seen).getTime();
+    if (isNaN(ageMs) || ageMs >= COOKIE_TTL_MS) return null;
+    const parsed = JSON.parse(row.host_info);
+    return typeof parsed?.cookie === "string" && parsed.cookie.startsWith("token=") ? parsed.cookie : null;
+  } catch {
+    return null;
+  }
+}
+
+async function savePersistedCookie(cookie: string): Promise<void> {
+  const sbUrl = Deno.env.get("SUPABASE_URL");
+  const sbKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!sbUrl || !sbKey) return;
+  try {
+    await fetch(`${sbUrl}/rest/v1/globalapp_bridge_status`, {
+      method: "POST",
+      headers: {
+        apikey: sbKey,
+        Authorization: `Bearer ${sbKey}`,
+        "Content-Profile": "quirofano",
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates",
+      },
+      body: JSON.stringify({
+        id: "cloud_session",
+        last_seen: new Date().toISOString(),
+        host_info: JSON.stringify({ cookie }),
+      }),
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
 async function loginGlobalapp(forceRefresh = false): Promise<string> {
   const now = Date.now();
   if (!forceRefresh && cachedCookie && now - cachedCookieTimestamp < COOKIE_TTL_MS) {
     return cachedCookie;
+  }
+
+  if (!forceRefresh) {
+    const dbCookie = await readPersistedCookie();
+    if (dbCookie) {
+      cachedCookie = dbCookie;
+      cachedCookieTimestamp = now;
+      return dbCookie;
+    }
   }
 
   const resp = await fetch(`${API_BASE}/usuarios/login-user`, {
@@ -184,6 +243,7 @@ async function loginGlobalapp(forceRefresh = false): Promise<string> {
   if (match && match[1]) {
     cachedCookie = `token=${match[1]}`;
     cachedCookieTimestamp = now;
+    await savePersistedCookie(cachedCookie);
     return cachedCookie;
   }
 
@@ -191,12 +251,13 @@ async function loginGlobalapp(forceRefresh = false): Promise<string> {
   if (data?.token) {
     cachedCookie = `token=${data.token}`;
     cachedCookieTimestamp = now;
+    await savePersistedCookie(cachedCookie);
     return cachedCookie;
   }
   throw new Error("No se recibió cookie token de Globalapp.");
 }
 
-async function findPatient(cookie: string, dni: string, name: string): Promise<any | null> {
+async function findPatient(cookie: string, dni: string, name: string): Promise<{ patient: any | null; authFailed: boolean }> {
   const cleanDni = (dni || "").replace(/\D/g, "").trim();
 
   // 1. Search by DNI first (strict priority)
@@ -206,12 +267,15 @@ async function findPatient(cookie: string, dni: string, name: string): Promise<a
     });
     const url = `${API_BASE}/pacientes/get-all-pacientes?pageSize=20&filters=${encodeURIComponent(filters)}`;
     const resp = await fetch(url, { headers: { ...BROWSER_HEADERS, Cookie: cookie } });
+    if (resp.status === 401 || resp.status === 403) {
+      return { patient: null, authFailed: true };
+    }
     if (resp.ok) {
       const data = await resp.json();
       const rows = data?.pacientes?.rows || [];
       const exact = rows.find((r: any) => String(r.numerodocumento).replace(/\D/g, "") === cleanDni);
-      if (exact) return exact;
-      if (rows.length > 0) return rows[0];
+      if (exact) return { patient: exact, authFailed: false };
+      if (rows.length > 0) return { patient: rows[0], authFailed: false };
     }
   }
 
@@ -223,14 +287,17 @@ async function findPatient(cookie: string, dni: string, name: string): Promise<a
     const filters = JSON.stringify({ orarr: [orGroup] });
     const url = `${API_BASE}/pacientes/get-all-pacientes?pageSize=20&filters=${encodeURIComponent(filters)}`;
     const resp = await fetch(url, { headers: { ...BROWSER_HEADERS, Cookie: cookie } });
+    if (resp.status === 401 || resp.status === 403) {
+      return { patient: null, authFailed: true };
+    }
     if (resp.ok) {
       const data = await resp.json();
       const rows = data?.pacientes?.rows || [];
-      if (rows.length > 0) return rows[0];
+      if (rows.length > 0) return { patient: rows[0], authFailed: false };
     }
   }
 
-  return null;
+  return { patient: null, authFailed: false };
 }
 
 function levenshtein(a: string, b: string): number {
@@ -419,11 +486,11 @@ Deno.serve(async (req: Request) => {
     // 1. Login to Globalapp API (reuses cached session token when warm)
     let cookie = await loginGlobalapp(false);
 
-    // 2. Find patient by DNI (or name fallback); if 401/expired, refresh login once
-    let patient = await findPatient(cookie, payload.patientDni, payload.patientName);
-    if (!patient) {
+    // 2. Find patient by DNI (or name fallback); refresh login ONLY on 401/403 expired session
+    let { patient, authFailed } = await findPatient(cookie, payload.patientDni, payload.patientName);
+    if (authFailed) {
       cookie = await loginGlobalapp(true);
-      patient = await findPatient(cookie, payload.patientDni, payload.patientName);
+      ({ patient } = await findPatient(cookie, payload.patientDni, payload.patientName));
     }
 
     if (!patient || !patient.id) {

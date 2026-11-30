@@ -151,12 +151,69 @@ export async function buildGlobalappPayload(
     }
 }
 
+export interface GlobalappAuditParams {
+    surgeryId: string;
+    userName: string;
+    auditAction: 'SYNC_GLOBALAPP' | 'SYNC_GLOBALAPP_ERROR' | 'SYNC_GLOBALAPP_DELEGATED' | 'SYNC_GLOBALAPP_QUEUED';
+    syncAction: string;
+    payload?: Partial<GlobalappSyncPayload> | any;
+    result?: any;
+    description: string;
+}
+
+/** Persists GlobalApp / Arco en C connection trace and result into quirofano.audit_logs.meta. */
+export async function logGlobalappAudit({
+    surgeryId,
+    userName,
+    auditAction,
+    syncAction,
+    payload,
+    result,
+    description
+}: GlobalappAuditParams): Promise<void> {
+    try {
+        const { error } = await supabase.from('audit_logs').insert({
+            user_name: userName,
+            user_role: 'Quirofano',
+            action: auditAction,
+            resource: 'Cirugía',
+            resource_id: surgeryId,
+            description,
+            meta: {
+                source: 'globalappSync',
+                sync_action: syncAction,
+                success: result?.success ?? null,
+                mode: result?.mode ?? null,
+                duration_ms: result?.duration_ms ?? null,
+                error: result?.error ?? null,
+                already_existed: result?.alreadyExisted ?? null,
+                created: result?.created ?? null,
+                deleted: result?.deleted ?? null,
+                run_log: result?.run_log ?? null,
+                log_lines: Array.isArray(result?.log_lines) ? result.log_lines : undefined,
+                diagnostics: result?.diagnostics ?? undefined,
+                patient_name: payload?.patientName ?? null,
+                patient_dni: payload?.patientDni ?? null,
+                surgery_date: payload?.surgeryDate ?? null,
+                arco_en_c: payload?.arcoEnC ?? null,
+                trigger_pac: payload?.triggerPac ?? null,
+                result
+            }
+        });
+        if (error) {
+            console.warn('[GlobalappSync] Error guardando audit_log:', error.message);
+        }
+    } catch (err: any) {
+        console.warn('[GlobalappSync] Excepción guardando audit_log:', err?.message || err);
+    }
+}
+
 export async function triggerGlobalappSync(
     surgeryId: string,
     action: 'start' | 'finish' | 'sync' | 'arco_en_c_only' | 'arco_en_c_revert',
     showBrowser: boolean = false,
     overrides?: Partial<GlobalappSyncPayload>
-): Promise<{ success: boolean; delegated?: boolean; mode?: string; parteId?: number; error?: string }> {
+): Promise<{ success: boolean; delegated?: boolean; queued?: boolean; mode?: string; parteId?: number; error?: string }> {
     const payload = await buildGlobalappPayload(surgeryId, action, showBrowser, overrides);
     if (!payload) {
         return { success: false, error: 'No se pudo construir el paquete de datos de la cirugía.' };
@@ -190,6 +247,17 @@ export async function triggerGlobalappSync(
                             updated_at: new Date().toISOString()
                         }, { onConflict: 'surgery_id' });
                 }
+                await logGlobalappAudit({
+                    surgeryId,
+                    userName: 'Sistema Globalapp (Electron)',
+                    auditAction: res?.success ? 'SYNC_GLOBALAPP' : 'SYNC_GLOBALAPP_ERROR',
+                    syncAction: 'arco_en_c_only',
+                    payload: syncPayload,
+                    result: res,
+                    description: res?.success
+                        ? `Arco en C sincronizado (${res.mode || 'ok'}) para ${payload.patientName} (DNI ${payload.patientDni}).`
+                        : `Error sincronizando Arco en C para ${payload.patientName} (DNI ${payload.patientDni}): ${res?.error || 'Desconocido'}`
+                });
                 return res;
             } catch (err: any) {
                 await supabase
@@ -200,6 +268,15 @@ export async function triggerGlobalappSync(
                         arco_en_c_synced: false,
                         updated_at: new Date().toISOString()
                     }, { onConflict: 'surgery_id' });
+                await logGlobalappAudit({
+                    surgeryId,
+                    userName: 'Sistema Globalapp (Electron)',
+                    auditAction: 'SYNC_GLOBALAPP_ERROR',
+                    syncAction: 'arco_en_c_only',
+                    payload: syncPayload,
+                    result: { success: false, error: err.message },
+                    description: `Excepción sincronizando Arco en C para ${payload.patientName} (DNI ${payload.patientDni}): ${err.message}`
+                });
                 return { success: false, error: err.message };
             }
         }
@@ -215,6 +292,15 @@ export async function triggerGlobalappSync(
                     requestId: `arco-en-c-${surgeryId}-${Date.now()}`,
                     syncPayload
                 }
+            });
+            await logGlobalappAudit({
+                surgeryId,
+                userName: 'Sistema Globalapp (Web/Tablet)',
+                auditAction: 'SYNC_GLOBALAPP_DELEGATED',
+                syncAction: 'arco_en_c_only',
+                payload: syncPayload,
+                result: { success: true, delegated: true, mode: 'delegated_to_pc' },
+                description: `Arco en C delegado a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`
             });
             return { success: true, delegated: true, mode: 'delegated_to_pc' };
         } catch (err: any) {
@@ -239,8 +325,28 @@ export async function triggerGlobalappSync(
                             updated_at: new Date().toISOString()
                         }, { onConflict: 'surgery_id' });
                 }
+                await logGlobalappAudit({
+                    surgeryId,
+                    userName: 'Sistema Globalapp (Electron)',
+                    auditAction: res?.success ? 'SYNC_GLOBALAPP' : 'SYNC_GLOBALAPP_ERROR',
+                    syncAction: 'arco_en_c_revert',
+                    payload: syncPayload,
+                    result: res,
+                    description: res?.success
+                        ? `Reversión de Arco en C completada (${res.mode || 'ok'}) para ${payload.patientName} (DNI ${payload.patientDni}).`
+                        : `Error revirtiendo Arco en C para ${payload.patientName} (DNI ${payload.patientDni}): ${res?.error || 'Desconocido'}`
+                });
                 return res;
             } catch (err: any) {
+                await logGlobalappAudit({
+                    surgeryId,
+                    userName: 'Sistema Globalapp (Electron)',
+                    auditAction: 'SYNC_GLOBALAPP_ERROR',
+                    syncAction: 'arco_en_c_revert',
+                    payload: syncPayload,
+                    result: { success: false, error: err.message },
+                    description: `Excepción revirtiendo Arco en C para ${payload.patientName} (DNI ${payload.patientDni}): ${err.message}`
+                });
                 return { success: false, error: err.message };
             }
         }
@@ -255,6 +361,15 @@ export async function triggerGlobalappSync(
                     requestId: `arco-en-c-revert-${surgeryId}-${Date.now()}`,
                     syncPayload
                 }
+            });
+            await logGlobalappAudit({
+                surgeryId,
+                userName: 'Sistema Globalapp (Web/Tablet)',
+                auditAction: 'SYNC_GLOBALAPP_DELEGATED',
+                syncAction: 'arco_en_c_revert',
+                payload: syncPayload,
+                result: { success: true, delegated: true, mode: 'delegated_to_pc' },
+                description: `Reversión de Arco en C delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`
             });
             return { success: true, delegated: true, mode: 'delegated_to_pc' };
         } catch (err: any) {
@@ -271,14 +386,14 @@ export async function triggerGlobalappSync(
         });
 
         if (!fnError && cloudRes && cloudRes.success) {
-            await supabase.from('audit_logs').insert({
-                user_name: 'Sistema Globalapp (Cloud)',
-                user_role: 'Quirofano',
-                action: 'SYNC_GLOBALAPP',
-                resource: 'Cirugía',
-                resource_id: surgeryId,
-                description: `Sincronización Globalapp (${action.toUpperCase()} - ${cloudRes.mode || 'ok'}) completada para ${payload.patientName} (DNI ${payload.patientDni}).`,
-                diff: { payload, result: cloudRes }
+            await logGlobalappAudit({
+                surgeryId,
+                userName: 'Sistema Globalapp (Cloud)',
+                auditAction: 'SYNC_GLOBALAPP',
+                syncAction: action,
+                payload,
+                result: cloudRes,
+                description: `Sincronización Globalapp (${action.toUpperCase()} - ${cloudRes.mode || 'ok'}) completada para ${payload.patientName} (DNI ${payload.patientDni}).`
             });
 
             // Al guardar la ficha técnica:
@@ -298,6 +413,17 @@ export async function triggerGlobalappSync(
                                     updated_at: new Date().toISOString()
                                 }, { onConflict: 'surgery_id' });
                         }
+                        await logGlobalappAudit({
+                            surgeryId,
+                            userName: 'Sistema Globalapp (Electron)',
+                            auditAction: arcoRes?.success ? 'SYNC_GLOBALAPP' : 'SYNC_GLOBALAPP_ERROR',
+                            syncAction: 'arco_en_c_only',
+                            payload: arcoPayload,
+                            result: arcoRes,
+                            description: arcoRes?.success
+                                ? `Verificación Arco en C post-sync (${arcoRes.mode || 'ok'}) para ${payload.patientName} (DNI ${payload.patientDni}).`
+                                : `Error verificando Arco en C post-sync para ${payload.patientName} (DNI ${payload.patientDni}): ${arcoRes?.error || 'Desconocido'}`
+                        });
                     }).catch(console.error);
                 } else {
                     const channel = supabase.channel('globalapp-sync-bridge');
@@ -325,6 +451,17 @@ export async function triggerGlobalappSync(
                                     updated_at: new Date().toISOString()
                                 }, { onConflict: 'surgery_id' });
                         }
+                        await logGlobalappAudit({
+                            surgeryId,
+                            userName: 'Sistema Globalapp (Electron)',
+                            auditAction: arcoRes?.success ? 'SYNC_GLOBALAPP' : 'SYNC_GLOBALAPP_ERROR',
+                            syncAction: 'arco_en_c_revert',
+                            payload: revertPayload,
+                            result: arcoRes,
+                            description: arcoRes?.success
+                                ? `Reversión Arco en C post-sync (${arcoRes.mode || 'ok'}) para ${payload.patientName} (DNI ${payload.patientDni}).`
+                                : `Error revirtiendo Arco en C post-sync para ${payload.patientName} (DNI ${payload.patientDni}): ${arcoRes?.error || 'Desconocido'}`
+                        });
                     }).catch(console.error);
                 } else {
                     const channel = supabase.channel('globalapp-sync-bridge');
@@ -343,17 +480,22 @@ export async function triggerGlobalappSync(
         }
 
         if (cloudRes && !cloudRes.success) {
-            console.warn('[GlobalappSync] Respuesta con alerta de globalapp-sync:', cloudRes.error);
-            await supabase.from('audit_logs').insert({
-                user_name: 'Sistema Globalapp (Cloud)',
-                user_role: 'Quirofano',
-                action: 'SYNC_GLOBALAPP_ERROR',
-                resource: 'Cirugía',
-                resource_id: surgeryId,
-                description: `Error en sincronización Globalapp (${action.toUpperCase()}): ${cloudRes.error}`,
-                diff: { payload, result: cloudRes }
-            });
-            return { success: false, error: cloudRes.error };
+            const errStr = String(cloudRes.error || '');
+            const isRateOrAuthLimit = /429|too many requests|error login globalapp|fetch failed|timeout|502|503|504/i.test(errStr);
+            if (!isRateOrAuthLimit) {
+                console.warn('[GlobalappSync] Respuesta con alerta de globalapp-sync:', cloudRes.error);
+                await logGlobalappAudit({
+                    surgeryId,
+                    userName: 'Sistema Globalapp (Cloud)',
+                    auditAction: 'SYNC_GLOBALAPP_ERROR',
+                    syncAction: action,
+                    payload,
+                    result: cloudRes,
+                    description: `Error en sincronización Globalapp (${action.toUpperCase()}): ${cloudRes.error}`
+                });
+                return { success: false, error: cloudRes.error };
+            }
+            console.warn('[GlobalappSync] Edge Function bloqueada/rate-limited (429/red), derivando a PC Quirófano:', errStr.slice(0, 120));
         }
 
         if (fnError) {
@@ -381,21 +523,57 @@ export async function triggerGlobalappSync(
                         .eq('surgery_id', surgeryId);
                 }
             }
-            await supabase.from('audit_logs').insert({
-                user_name: 'Sistema Globalapp (Electron)',
-                user_role: 'Quirofano',
-                action: 'SYNC_GLOBALAPP',
-                resource: 'Cirugía',
-                resource_id: surgeryId,
+            await logGlobalappAudit({
+                surgeryId,
+                userName: 'Sistema Globalapp (Electron)',
+                auditAction: res?.success ? 'SYNC_GLOBALAPP' : 'SYNC_GLOBALAPP_ERROR',
+                syncAction: action,
+                payload,
+                result: res,
                 description: res?.success
                     ? `Sincronización Globalapp (${action.toUpperCase()} - ${res.mode || 'ok'}) completada para ${payload.patientName} (DNI ${payload.patientDni}).`
-                    : `Error en sincronización Globalapp (${action.toUpperCase()}): ${res?.error || 'Desconocido'}`,
-                diff: { payload, result: res }
+                    : `Error en sincronización Globalapp (${action.toUpperCase()}): ${res?.error || 'Desconocido'}`
             });
             return res;
         } catch (err: any) {
             return { success: false, error: err.message };
         }
+    }
+
+    // 3. Web/Tablet fallback: delegate via Broadcast if PC Quirófano bridge is online, otherwise queue
+    try {
+        const { data: bridgeRow } = await supabase
+            .from('globalapp_bridge_status')
+            .select('last_seen')
+            .eq('id', 'default')
+            .maybeSingle();
+        const bridgeOnline = bridgeRow?.last_seen
+            ? (Date.now() - new Date(bridgeRow.last_seen).getTime()) < 3 * 60 * 1000
+            : false;
+
+        if (bridgeOnline) {
+            const channel = supabase.channel('globalapp-sync-bridge');
+            await channel.send({
+                type: 'broadcast',
+                event: 'RUN_GLOBALAPP_SYNC',
+                payload: {
+                    requestId: `sync-${action}-${surgeryId}-${Date.now()}`,
+                    syncPayload: payload
+                }
+            });
+            await logGlobalappAudit({
+                surgeryId,
+                userName: 'Sistema Globalapp (Web/Tablet)',
+                auditAction: 'SYNC_GLOBALAPP_DELEGATED',
+                syncAction: action,
+                payload,
+                result: { success: true, delegated: true, mode: 'delegated_to_pc_fallback' },
+                description: `Sincronización Globalapp (${action.toUpperCase()}) delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`
+            });
+            return { success: true, delegated: true, mode: 'delegated_to_pc_fallback' };
+        }
+    } catch (bErr) {
+        console.warn('[GlobalappSync] Error verificando puente PC Quirófano, encolando:', bErr);
     }
 
     await supabase.from('globalapp_sync_queue').insert({
@@ -405,14 +583,14 @@ export async function triggerGlobalappSync(
         status: 'pending'
     });
 
-    await supabase.from('audit_logs').insert({
-        user_name: 'Sistema Globalapp (Web/Tablet)',
-        user_role: 'Quirofano',
-        action: 'SYNC_GLOBALAPP_QUEUED',
-        resource: 'Cirugía',
-        resource_id: surgeryId,
-        description: `Sincronización Globalapp (${action.toUpperCase()}) encolada para ${payload.patientName} (DNI ${payload.patientDni}): Cloud no disponible, esperando puente Electron.`,
-        diff: { payload }
+    await logGlobalappAudit({
+        surgeryId,
+        userName: 'Sistema Globalapp (Web/Tablet)',
+        auditAction: 'SYNC_GLOBALAPP_QUEUED',
+        syncAction: action,
+        payload,
+        result: { success: true, queued: true, mode: 'queued_for_bridge' },
+        description: `Sincronización Globalapp (${action.toUpperCase()}) encolada para ${payload.patientName} (DNI ${payload.patientDni}): Cloud no disponible, esperando puente Electron.`
     });
 
     return { success: true, queued: true, mode: 'queued_for_bridge' };

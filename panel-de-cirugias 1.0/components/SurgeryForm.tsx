@@ -37,6 +37,23 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
     const [isLoaded, setIsLoaded] = useState(false);
     const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
     const [formId, setFormId] = useState<string | null>(null);
+    const loadedFormSnapshotRef = useRef<Record<string, any> | null>(null);
+
+    const buildClinicalSnapshot = (f: Record<string, any>) => ({
+        ayudante_1: f.ayudante_1 || '',
+        ayudante_2: f.ayudante_2 || '',
+        cardiologo: f.cardiologo || '',
+        instrumentadora: f.instrumentadora || '',
+        anestesia_inicio: f.anestesia_inicio ? String(f.anestesia_inicio).substring(0, 5) : '',
+        anestesia_fin: f.anestesia_fin ? String(f.anestesia_fin).substring(0, 5) : '',
+        cirugia_inicio: f.cirugia_inicio ? String(f.cirugia_inicio).substring(0, 5) : '',
+        cirugia_fin: f.cirugia_fin ? String(f.cirugia_fin).substring(0, 5) : '',
+        anatomia_patologica: f.anatomia_patologica || '',
+        cultivo: f.cultivo || '',
+        procedimiento_efectuado: f.procedimiento_efectuado || '',
+        anesthesiologist_signature: f.anesthesiologist_signature || null,
+        surgeon_signature: f.surgeon_signature || null,
+    });
 
     const [isDirty, setIsDirty] = useState(false);
     const [showSuccess, setShowSuccess] = useState(false);
@@ -139,6 +156,16 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
             if (data) {
                 if (!formId && data.id) setFormId(data.id);
                 if (data.updated_at) setLastUpdatedAt(data.updated_at);
+                if (!loadedFormSnapshotRef.current) {
+                    loadedFormSnapshotRef.current = buildClinicalSnapshot(fields);
+                } else {
+                    if (fields.cirugia_inicio !== undefined) {
+                        loadedFormSnapshotRef.current.cirugia_inicio = String(fields.cirugia_inicio || '').substring(0, 5);
+                    }
+                    if (fields.cirugia_fin !== undefined) {
+                        loadedFormSnapshotRef.current.cirugia_fin = String(fields.cirugia_fin || '').substring(0, 5);
+                    }
+                }
             }
         };
 
@@ -276,9 +303,20 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
 
         const channel = supabase.channel('globalapp-sync-bridge');
         channel
-            .on('broadcast', { event: 'GLOBALAPP_SYNC_RESULT' }, (msg: any) => {
-                const { surgeryId, action, result } = msg?.payload || {};
+            .on('broadcast', { event: 'GLOBALAPP_SYNC_RESULT' }, async (msg: any) => {
+                const { surgeryId, action, updatedAt, result } = msg?.payload || {};
                 if (surgeryId !== surgery.id) return;
+
+                if (updatedAt) {
+                    setLastUpdatedAt(updatedAt);
+                } else {
+                    const { data: latest } = await supabase
+                        .from('surgery_forms')
+                        .select('updated_at')
+                        .eq('surgery_id', surgery.id)
+                        .maybeSingle();
+                    if (latest?.updated_at) setLastUpdatedAt(latest.updated_at);
+                }
 
                 if (action === 'arco_en_c_only') {
                     if (result?.success) {
@@ -500,6 +538,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                 }));
                 setItems(loadedItems);
                 originalItemsRef.current = JSON.parse(JSON.stringify(loadedItems));
+                loadedFormSnapshotRef.current = buildClinicalSnapshot(form);
             }
             setIsLoaded(true);
         } catch (err) {
@@ -695,7 +734,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
             if (formId) {
                 const { data: currentForm, error: checkError } = await supabase
                     .from('surgery_forms')
-                    .select('updated_at')
+                    .select('updated_at, ayudante_1, ayudante_2, cardiologo, instrumentadora, anestesia_inicio, anestesia_fin, cirugia_inicio, cirugia_fin, anatomia_patologica, cultivo, procedimiento_efectuado, anesthesiologist_signature, surgeon_signature')
                     .eq('id', formId)
                     .single();
 
@@ -704,9 +743,19 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                     const dbUpdate = currentForm.updated_at.substring(0, 19);
                     const localUpdate = lastUpdatedAt.substring(0, 19);
                     if (dbUpdate !== localUpdate) {
-                        alert('Conflicto de Edición: Otro usuario ha modificado esta ficha mientras la tenías abierta. Por favor, cierre la ficha y vuelva a abrirla para ver los cambios más recientes.');
-                        setLoading(false);
-                        return;
+                        // Ignore timestamp bumps caused solely by background Arco en C sync / clock skew
+                        const snap = loadedFormSnapshotRef.current;
+                        const dbSnap = buildClinicalSnapshot(currentForm);
+                        const hasExternalClinicalEdit = snap
+                            ? Object.keys(snap).some(k => snap[k] !== dbSnap[k])
+                            : true;
+
+                        if (hasExternalClinicalEdit) {
+                            alert('Conflicto de Edición: Otro usuario ha modificado esta ficha mientras la tenías abierta. Por favor, cierre la ficha y vuelva a abrirla para ver los cambios más recientes.');
+                            setLoading(false);
+                            return;
+                        }
+                        setLastUpdatedAt(currentForm.updated_at);
                     }
                 }
             }
@@ -816,11 +865,12 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
             const { data: upsertData, error: upsertError } = await supabase
                 .from('surgery_forms')
                 .upsert(formData, { onConflict: 'surgery_id' })
-                .select('id')
+                .select('id, updated_at')
                 .single();
 
             if (upsertError) throw upsertError;
             currentFormId = upsertData.id;
+            const savedUpdatedAt = (upsertData as any)?.updated_at || formData.updated_at;
 
             if (currentFormId) {
                 // Stock Deduction & Reversion Logic (Only executes when global stock consumption is enabled)
@@ -927,7 +977,8 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
 
                 // IMPORTANT: Update local state to allow subsequent saves without reopening the form
                 setFormId(currentFormId);
-                setLastUpdatedAt(formData.updated_at);
+                setLastUpdatedAt(savedUpdatedAt);
+                loadedFormSnapshotRef.current = buildClinicalSnapshot(formData);
             }
 
 

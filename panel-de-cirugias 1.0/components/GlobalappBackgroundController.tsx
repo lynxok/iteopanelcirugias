@@ -112,33 +112,46 @@ export const GlobalappBackgroundController: React.FC = () => {
                     console.log('[GlobalappBridge] Ejecutando sincronización recibida desde Tablet/Web:', syncPayload);
                     const res = await (window as any).electronAPI.runGlobalappScraper(syncPayload);
 
+                    let updatedAt: string | null = null;
                     if (res?.success) {
                         if (syncPayload.action === 'arco_en_c_revert') {
-                            await supabase
+                            const { data: upRow } = await supabase
                                 .from('surgery_forms')
                                 .upsert({
                                     surgery_id: syncPayload.surgeryId,
                                     arco_en_c: false,
-                                    arco_en_c_synced: false
-                                }, { onConflict: 'surgery_id' });
+                                    arco_en_c_synced: false,
+                                    updated_at: new Date().toISOString()
+                                }, { onConflict: 'surgery_id' })
+                                .select('updated_at')
+                                .maybeSingle();
+                            updatedAt = upRow?.updated_at ?? null;
                         } else if (syncPayload.arcoEnC || syncPayload.action === 'arco_en_c_only') {
-                            await supabase
+                            const { data: upRow } = await supabase
                                 .from('surgery_forms')
                                 .upsert({
                                     surgery_id: syncPayload.surgeryId,
                                     arco_en_c: true,
-                                    arco_en_c_synced: true
-                                }, { onConflict: 'surgery_id' });
+                                    arco_en_c_synced: true,
+                                    updated_at: new Date().toISOString()
+                                }, { onConflict: 'surgery_id' })
+                                .select('updated_at')
+                                .maybeSingle();
+                            updatedAt = upRow?.updated_at ?? null;
                         }
                     } else {
                         if (syncPayload.action === 'arco_en_c_only') {
-                            await supabase
+                            const { data: upRow } = await supabase
                                 .from('surgery_forms')
                                 .upsert({
                                     surgery_id: syncPayload.surgeryId,
                                     arco_en_c: false,
-                                    arco_en_c_synced: false
-                                }, { onConflict: 'surgery_id' });
+                                    arco_en_c_synced: false,
+                                    updated_at: new Date().toISOString()
+                                }, { onConflict: 'surgery_id' })
+                                .select('updated_at')
+                                .maybeSingle();
+                            updatedAt = upRow?.updated_at ?? null;
                         }
                     }
 
@@ -151,6 +164,7 @@ export const GlobalappBackgroundController: React.FC = () => {
                                 requestId,
                                 surgeryId: syncPayload.surgeryId,
                                 action: syncPayload.action,
+                                updatedAt,
                                 result: res
                             }
                         });
