@@ -845,7 +845,7 @@ const Calendar: React.FC = () => {
                     .eq('active', true),
                 supabase
                     .from('surgeries')
-                    .select('id, surgery_date, start_time, estimated_duration, procedure_name, status, operating_room_id, doctor_id, patient_id, anesthesiologist_id, vendor_id, authorization_date, patient_available_from, requires_prosthesis, ortho_validated, pre_op_date, consent_signed, priority, is_ambulatory, actual_start_time, actual_end_time, internacion_notified, original_surgery_date, original_start_time, is_guardia, suggested_date, patient_unable_to_attend, medical_coverage, created_at, doctor_priority_validated, suspension_reason, suspension_observations, patients(full_name), doctors!doctor_id(full_name), surgery_materials(id)')
+                    .select('id, surgery_date, start_time, estimated_duration, procedure_name, status, operating_room_id, doctor_id, patient_id, anesthesiologist_id, vendor_id, authorization_date, patient_available_from, requires_prosthesis, ortho_validated, pre_op_date, consent_signed, priority, is_ambulatory, actual_start_time, actual_end_time, internacion_notified, original_surgery_date, original_start_time, is_guardia, suggested_date, patient_unable_to_attend, medical_coverage, created_at, doctor_priority_validated, suspension_reason, suspension_observations, operating_room:operating_rooms!operating_room_id(is_ambulatory), patients(full_name), doctors!doctor_id(full_name), surgery_materials(id)')
                     .or(`surgery_date.gte.${startStr},surgery_date.is.null`)
                     .or(`surgery_date.lte.${endStr},surgery_date.is.null`)
                     .order('surgery_date', { ascending: true })
@@ -999,7 +999,8 @@ const Calendar: React.FC = () => {
                 if (!s.medical_coverage) missingDocs.push('Prestador');
                 if (!s.authorization_date) missingDocs.push('Autorización');
 
-                const isAmbulatorySurgery = !!s.is_ambulatory || !!s.operating_room?.is_ambulatory;
+                const orObj = Array.isArray(s.operating_room) ? s.operating_room[0] : s.operating_room;
+                const isAmbulatorySurgery = !!s.is_ambulatory || !!orObj?.is_ambulatory;
 
                 const hasExams = isAmbulatorySurgery || s.pre_op_date || docs.includes('studies');
                 if (!hasExams) missingDocs.push('Exámenes');

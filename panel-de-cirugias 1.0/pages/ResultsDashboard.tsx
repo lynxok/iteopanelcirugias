@@ -171,10 +171,30 @@ const parseTimeToMinutes = (timeStr?: string | null): number | null => {
     return parts[0] * 60 + parts[1];
 };
 
-const enrichSurgeryStatus = (surgery: any, _admissionsMap: Record<string, any[]>) => {
+const getTodayBuenosAires = (): string => {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Argentina/Buenos_Aires',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(new Date());
+};
+
+const enrichSurgeryStatus = (
+    surgery: any,
+    _admissionsMap: Record<string, any[]>,
+    todayStr: string = getTodayBuenosAires()
+) => {
     const hasRealEndTime = Boolean(surgery.surgery_date && surgery.actual_end_time);
-    const isAmbulatory = Boolean(surgery.is_ambulatory || surgery.operating_rooms?.is_ambulatory);
-    const isFinished = hasRealEndTime || (isAmbulatory && surgery.status === 'completed');
+    const orObj = Array.isArray(surgery.operating_rooms) ? surgery.operating_rooms[0] : surgery.operating_rooms;
+    const isAmbulatory = Boolean(surgery.is_ambulatory || orObj?.is_ambulatory);
+    const isCompletedPastAmbulatory = Boolean(
+        surgery.surgery_date &&
+        isAmbulatory &&
+        surgery.status === 'completed' &&
+        surgery.surgery_date < todayStr
+    );
+    const isFinished = hasRealEndTime || isCompletedPastAmbulatory;
     if (isFinished) {
         return { ...surgery, status: 'completed' };
     }
@@ -875,11 +895,15 @@ const ResultsDashboard: React.FC = () => {
                             surgery_date,
                             start_time,
                             is_guardia,
+                            is_ambulatory,
                             procedure_name,
                             doctor_id,
                             patient_id,
                             actual_start_time,
                             actual_end_time,
+                            operating_rooms!operating_room_id (
+                                is_ambulatory
+                            ),
                             doctors!doctor_id (
                                 full_name,
                                 specialty
@@ -968,7 +992,8 @@ const ResultsDashboard: React.FC = () => {
     }, [rawAdmissions]);
 
     const enrichedSurgeries = useMemo(() => {
-        return rawSurgeries.map((s: any) => enrichSurgeryStatus(s, admissionsMap));
+        const todayStr = getTodayBuenosAires();
+        return rawSurgeries.map((s: any) => enrichSurgeryStatus(s, admissionsMap, todayStr));
     }, [rawSurgeries, admissionsMap]);
 
     // --- Reactively calculate global KPIs ---
