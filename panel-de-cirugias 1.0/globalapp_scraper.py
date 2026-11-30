@@ -27,6 +27,7 @@ from playwright.sync_api import sync_playwright
 
 _RUN_LOG_PATH = None
 _CONNECTIONS_LOG_PATH = None
+_RUN_LOG_LINES = []
 
 
 def _resolve_writable_dir(folder_name: str) -> str:
@@ -48,7 +49,8 @@ def _resolve_writable_dir(folder_name: str) -> str:
 
 def _init_run_log(payload: dict) -> str:
     """Initializes a per-trigger log file and appends a start entry to the daily connections log."""
-    global _RUN_LOG_PATH, _CONNECTIONS_LOG_PATH
+    global _RUN_LOG_PATH, _CONNECTIONS_LOG_PATH, _RUN_LOG_LINES
+    _RUN_LOG_LINES = []
     logs_dir = _resolve_writable_dir("globalapp_logs")
     now = datetime.now()
     ts = now.strftime("%Y%m%d_%H%M%S")
@@ -80,6 +82,13 @@ def _init_run_log(payload: dict) -> str:
 def _finalize_run_log(result: dict, duration_ms: int, diagnostics: dict = None):
     """Appends the final result and network/console summary to both the per-run log and daily connections log."""
     now = datetime.now()
+    if isinstance(result, dict):
+        result["log_lines"] = list(_RUN_LOG_LINES)
+        if diagnostics and (diagnostics.get("network_errors") or diagnostics.get("console_errors")):
+            result["diagnostics"] = {
+                "network_errors": (diagnostics.get("network_errors") or [])[:20],
+                "console_errors": (diagnostics.get("console_errors") or [])[:20],
+            }
     if _RUN_LOG_PATH:
         try:
             with open(_RUN_LOG_PATH, "a", encoding="utf-8") as f:
@@ -116,6 +125,7 @@ def _finalize_run_log(result: dict, duration_ms: int, diagnostics: dict = None):
 def log(msg: str):
     line = f"[Globalapp] {msg}"
     print(line, flush=True)
+    _RUN_LOG_LINES.append(f"[{datetime.now().strftime('%H:%M:%S')}] {line}")
     if _RUN_LOG_PATH:
         try:
             with open(_RUN_LOG_PATH, "a", encoding="utf-8") as f:
@@ -880,8 +890,24 @@ def _capture_error_artifacts(
 
 def _login_globalapp(page, user_email: str, user_password: str, diagnostics: dict):
     """Logs into GlobalApp and verifies the main navigation shell loaded instead of relying on a blind sleep."""
-    log("Iniciando sesión en https://er.globalapp.ar/login ...")
+    log("Abriendo https://er.globalapp.ar/login ...")
     page.goto("https://er.globalapp.ar/login", timeout=30000)
+
+    # Check if persistent profile already has an active session
+    for _ in range(6):
+        page.wait_for_timeout(500)
+        try:
+            has_nav = (
+                page.get_by_role("link", name="Internaciones").count() > 0
+                or page.get_by_role("link", name="Quirofanos").count() > 0
+            )
+            if has_nav and "/login" not in page.url:
+                log("Sesión persistente activa en GlobalApp, omitiendo login.")
+                return
+        except Exception:
+            pass
+
+    log("Iniciando sesión en https://er.globalapp.ar/login ...")
     page.get_by_role("textbox", name="Ingrese su usuario").fill(user_email)
     page.locator("input[type=\"password\"]").fill(user_password)
     page.get_by_role("button", name="Ingresar").click()
@@ -1367,10 +1393,18 @@ def run_sync(payload: dict):
     run_log_path = _init_run_log(payload)
     started_at = time.monotonic()
 
+    profile_base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    profile_dir = os.path.join(profile_base, "PanelCirugias", "globalapp_profile")
+    os.makedirs(profile_dir, exist_ok=True)
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not show_browser)
-        context = browser.new_context(viewport={"width": 1440, "height": 900})
-        page = context.new_page()
+        context = p.chromium.launch_persistent_context(
+            user_data_dir=profile_dir,
+            headless=not show_browser,
+            viewport={"width": 1440, "height": 900},
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        page = context.pages[0] if context.pages else context.new_page()
         diagnostics = _attach_diagnostics(page)
 
         try:
@@ -1455,7 +1489,6 @@ def run_sync(payload: dict):
             sys.exit(1)
         finally:
             context.close()
-            browser.close()
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
