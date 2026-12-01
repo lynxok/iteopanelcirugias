@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useAuth } from './AuthContext';
 import { supabase } from './supabase';
 import { LEGACY_PERMISSIONS, checkAccess } from './permissions';
+import { hasDireccionAccess } from '../../types';
 
 // Caché en memoria a nivel módulo para evitar peticiones duplicadas durante la navegación
 let memoryCachedPermissions: any = null;
@@ -68,8 +69,8 @@ export const useRolePermissions = () => {
 
     const userRole = (user.role || '').toLowerCase();
 
-    // 1. SuperAdmin y Dirección tienen pase libre a todo el sistema
-    if (userRole === 'superadmin' || userRole === 'direccion') {
+    // 1. SuperAdmin y Dirección (o Médico con permisos de Dirección) tienen pase libre a todo el sistema
+    if (userRole === 'superadmin' || hasDireccionAccess(user)) {
       return true;
     }
 

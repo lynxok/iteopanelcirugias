@@ -49,7 +49,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                             can_view_all_vendors: data.can_view_all_vendors,
                             is_turno_tarde: data.is_turno_tarde,
                             has_tecnico_section_access: data.has_tecnico_section_access,
-                            can_manage_nursing_shifts: data.can_manage_nursing_shifts
+                            can_manage_nursing_shifts: data.can_manage_nursing_shifts,
+                            has_direccion_permissions: data.has_direccion_permissions
                         };
                         setUser(appUser);
                         localStorage.setItem('simulated_user', JSON.stringify(appUser));
@@ -128,7 +129,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 can_view_all_vendors: data.can_view_all_vendors,
                 is_turno_tarde: data.is_turno_tarde,
                 has_tecnico_section_access: data.has_tecnico_section_access,
-                can_manage_nursing_shifts: data.can_manage_nursing_shifts
+                can_manage_nursing_shifts: data.can_manage_nursing_shifts,
+                has_direccion_permissions: data.has_direccion_permissions
             };
 
             setUser(appUser);

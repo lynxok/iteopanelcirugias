@@ -229,7 +229,15 @@ export interface AppUser {
   is_turno_tarde?: boolean;
   has_tecnico_section_access?: boolean;
   can_manage_nursing_shifts?: boolean;
+  has_direccion_permissions?: boolean;
 }
+
+export const hasDireccionAccess = (
+  user: Pick<AppUser, 'role' | 'has_direccion_permissions'> | null | undefined
+): boolean => {
+  if (!user) return false;
+  return user.role === 'Direccion' || (user.role === 'Medico' && !!user.has_direccion_permissions);
+};
 
 export interface ResidentLevelHistoryEntry {
   level: 'R1' | 'R2' | 'R3' | 'R4';

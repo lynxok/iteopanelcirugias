@@ -22,6 +22,7 @@ import re
 import json
 import time
 import random
+import difflib
 import unicodedata
 from datetime import datetime
 from playwright.sync_api import sync_playwright
@@ -156,17 +157,17 @@ def map_anesthesia(anesthesia_raw: str) -> str:
     if not norm:
         return "General"
     if "RAQUI" in norm or "ESPINAL" in norm:
-        return "Raquídea"
+        return "Raquidea"
     if "PERI" in norm or "EPIDURAL" in norm:
         return "Peridural"
+    if "TRONC" in norm:
+        return "Troncal"
     if "SEDA" in norm or "NLA" in norm:
-        return "Sedación"
-    if "REGIONAL" in norm or "PLEX" in norm or "BLOQUEO" in norm:
-        return "Regional"
+        return "NLA"
+    if "PLEX" in norm or "REGIONAL" in norm or "BLOQUEO" in norm:
+        return "Plexual"
     if "LOCAL" in norm:
         return "Local"
-    if "SIN" in norm or "NINGUNA" in norm:
-        return "Sin Anestesia"
     return "General"
 
 def map_operating_room(or_name: str) -> str:
@@ -237,17 +238,39 @@ def validate_patient_identity(dni_target: str, name_target: str, candidate_text:
         f"'{candidate_text.strip()}', mientras que en el Panel de Cirugías el paciente es '{name_target}'."
     )
 
+def _collapse_repeated(word: str) -> str:
+    """Collapses consecutive duplicate letters (e.g. DEGANUTTI -> DEGANUTI) for typo-tolerant matching."""
+    return re.sub(r'([A-Z])\1+', r'\1', normalize_str(word))
+
 def extract_search_tokens(person_name: str, license_number: str = "") -> list:
-    """Returns ordered search candidates for Globalapp professional lookup (strictly license or surname)."""
+    """Returns ordered search candidates for Globalapp professional lookup (license, surname, prefix, given name)."""
     candidates = []
     if license_number and str(license_number).strip():
         candidates.append(str(license_number).strip())
     if person_name:
-        clean = person_name.replace("Dr.", "").replace("Dra.", "").replace("Dr", "").replace("Dra", "").replace(",", " ").strip()
+        clean = re.sub(r'\b(?:dr|dra|lic|med|enf)\.?\b', ' ', person_name, flags=re.IGNORECASE)
+        clean = clean.replace(",", " ").strip()
         parts = [p.strip() for p in clean.split() if len(p.strip()) >= 2]
         if parts:
-            # Only search by primary surname (parts[0]); never by given name alone
-            candidates.append(parts[0])
+            # Handle compound surnames like "DE LEON" or "DE LA CRUZ" before falling back to first non-stopword
+            first_non_stop_idx = next(
+                (idx for idx, tok in enumerate(parts) if len(tok) >= 3 and normalize_str(tok) not in STOPWORDS),
+                0
+            )
+            if first_non_stop_idx > 0:
+                compound = " ".join(parts[:first_non_stop_idx + 1])
+                candidates.append(compound)
+            primary = parts[first_non_stop_idx]
+            if primary not in candidates:
+                candidates.append(primary)
+            if len(primary) >= 6:
+                prefix = primary[:5]
+                if prefix not in candidates:
+                    candidates.append(prefix)
+            for given in parts[first_non_stop_idx + 1:]:
+                if len(given) >= 4 and normalize_str(given) not in STOPWORDS and given not in candidates:
+                    candidates.append(given)
+                    break
     return candidates
 
 def get_modal_combobox(page, modal_index: int, fallback_selector: str = None):
@@ -267,7 +290,7 @@ def get_modal_combobox(page, modal_index: int, fallback_selector: str = None):
     return modal_combos.first
 
 def select_vs_combobox_option(page, combobox_selector: str, option_text: str, modal_index: int = None):
-    """Opens a Vue-Select combobox and clicks the matching option."""
+    """Opens a Vue-Select combobox and clicks the matching option (accent-insensitive fallback)."""
     try:
         combo = get_modal_combobox(page, modal_index, combobox_selector) if modal_index is not None else page.locator(combobox_selector).first
         combo.click()
@@ -279,6 +302,15 @@ def select_vs_combobox_option(page, combobox_selector: str, option_text: str, mo
             opt.first.click()
             page.wait_for_timeout(300)
             return True
+        target_norm = normalize_str(option_text)
+        opts = page.locator(".vs__dropdown-menu li, [role='option']")
+        for idx in range(opts.count()):
+            txt = opts.nth(idx).inner_text().strip()
+            if normalize_str(txt) == target_norm:
+                opts.nth(idx).click()
+                page.wait_for_timeout(300)
+                return True
+        page.keyboard.press("Escape")
     except Exception as e:
         log(f"Advertencia seleccionando {option_text} en {combobox_selector}: {e}")
     return False
@@ -369,10 +401,75 @@ def set_date_input_ddmmyyyy(page, input_locator, date_yyyy_mm_dd: str):
     input_locator.press("Tab")
     page.wait_for_timeout(300)
 
+def _confirm_delete_dialog_if_present(page):
+    """Clicks confirmation button if Globalapp prompts 'Se eliminara el Profesional seleccionado'."""
+    page.wait_for_timeout(350)
+    try:
+        dlg = page.locator(".vs-dialog, [role='dialog']")
+        if dlg.count() > 0 and dlg.first.is_visible():
+            btn = dlg.first.locator("button").filter(has_text=re.compile(r"Aceptar|Accept|Eliminar|S[ií]", re.I))
+            if btn.count() > 0 and btn.first.is_visible():
+                btn.first.click()
+                page.wait_for_timeout(450)
+    except Exception:
+        pass
+
+
+def _fuzzy_surname_match(primary_surname: str, txt_words: set, has_given_hit: bool) -> int:
+    """Returns 2 for exact surname match, 1 for double-letter/fuzzy match (requiring given-name hit if given name exists), else 0."""
+    if not primary_surname:
+        return 0
+    if primary_surname in txt_words:
+        return 2
+    if not has_given_hit:
+        return 0
+    collapsed_target = _collapse_repeated(primary_surname)
+    for w in txt_words:
+        if len(w) < 3 or w.isdigit():
+            continue
+        if collapsed_target and _collapse_repeated(w) == collapsed_target:
+            return 1
+        if difflib.SequenceMatcher(None, primary_surname, w).ratio() >= 0.84:
+            return 1
+    return 0
+
+
+def _find_matching_professional_text(items, person_name: str) -> str | None:
+    """Picks the best professional suggestion matching primary surname (with double-letter/typo fallback) and given-name tokens."""
+    raw_words = [
+        normalize_str(w)
+        for w in re.sub(r'\b(?:dr|dra|lic|med|enf)\.?\b', ' ', person_name or "", flags=re.IGNORECASE).replace(",", " ").split()
+        if len(w) >= 3
+    ]
+    non_stop = [w for w in raw_words if w not in STOPWORDS]
+    primary_surname = non_stop[0] if non_stop else (raw_words[0] if raw_words else "")
+    extra_tokens = [w for w in non_stop[1:]]
+
+    best_txt = None
+    best_score = -1
+    count = items.count()
+    for idx in range(min(count, 25)):
+        txt = items.nth(idx).inner_text().strip()
+        if "\n" in txt or len(txt) > 80:
+            continue
+        norm_txt = normalize_str(txt)
+        txt_words = set(re.sub(r'[^A-Z0-9\s]', ' ', norm_txt).split())
+        if "-" not in norm_txt:
+            continue
+        given_hits = sum(1 for tok in extra_tokens if tok in txt_words)
+        surname_tier = _fuzzy_surname_match(primary_surname, txt_words, given_hits >= 1 or not extra_tokens)
+        if surname_tier > 0:
+            score = (10 if surname_tier == 2 else 7) + given_hits * 5
+            if score > best_score:
+                best_score = score
+                best_txt = txt
+    return best_txt
+
+
 def search_and_add_professional(page, role_label: str, person_name: str, license_number: str = "", anesthesia_type: str = None, is_first_on_create: bool = False):
     """
     Selects the explicit role in #vs6__combobox ('Espe.', 'Anes.', 'Ayu. 1', 'Ayu 2'),
-    searches the professional in .gmed-search-suggest, and adds them to the table.
+    searches the professional in .gmed-search-suggest, clicks '+' and verifies table row insertion.
     """
     if not person_name and not license_number:
         return False
@@ -382,10 +479,9 @@ def search_and_add_professional(page, role_label: str, person_name: str, license
     # 1. Select explicit role in modal combobox index 3 so we can skip Anes. if absent
     select_vs_combobox_option(page, "#vs6__combobox", role_label, modal_index=3)
 
-    # 2. Search professional in gmed-search-suggest
+    # 2. Search professional in gmed-search-suggest (poll up to 4.5s for autocomplete)
     candidates = extract_search_tokens(person_name, license_number)
     selected = False
-    norm_full_words = [normalize_str(w) for w in (person_name or "").replace(",", " ").split() if len(w) >= 3]
 
     for token in candidates:
         try:
@@ -394,28 +490,25 @@ def search_and_add_professional(page, role_label: str, person_name: str, license
             suggest_box.fill("")
             page.wait_for_timeout(200)
             suggest_box.fill(token)
-            page.wait_for_timeout(1200)
 
-            # Look for suggestion item containing "- "
-            items = page.locator(".parte-quirurgico-create li, .parte-quirurgico-create div, .parte-quirurgico-create span").filter(has_text="- ")
             matched_txt = None
-
-            # Try matching all words or surname
-            count = items.count()
-            for idx in range(min(count, 25)):
-                txt = items.nth(idx).inner_text().strip()
-                if "\n" in txt or len(txt) > 80:
-                    continue
-                norm_txt = normalize_str(txt)
-                primary_surname = norm_full_words[0] if norm_full_words else ""
-                if "-" in norm_txt and primary_surname and primary_surname in norm_txt.split():
-                    matched_txt = txt
+            for _ in range(9):
+                page.wait_for_timeout(500)
+                items = page.locator(".parte-quirurgico-create .gmed-search-suggest .cursor-pointer").filter(has_text="- ")
+                if items.count() == 0:
+                    items = page.locator(".parte-quirurgico-create .cursor-pointer").filter(has_text="- ")
+                matched_txt = _find_matching_professional_text(items, person_name)
+                if matched_txt:
                     break
 
             if matched_txt:
-                page.locator(".parte-quirurgico-create").get_by_text(matched_txt, exact=True).last.click()
+                opt = page.locator(".parte-quirurgico-create .gmed-search-suggest .cursor-pointer").filter(has_text=matched_txt)
+                if opt.count() > 0:
+                    opt.last.click()
+                else:
+                    page.locator(".parte-quirurgico-create").get_by_text(matched_txt, exact=True).last.click()
                 selected = True
-                page.wait_for_timeout(500)
+                page.wait_for_timeout(450)
                 break
         except Exception as e:
             log(f"Intento de búsqueda con '{token}' falló: {e}")
@@ -424,19 +517,33 @@ def search_and_add_professional(page, role_label: str, person_name: str, license
         log(f"No se encontró coincidencia en Globalapp para [{role_label}] {person_name}.")
         return False
 
-    # 3. If Anesthesia type is provided (usually on first specialist load), select it in modal combobox index 4
+    # 3. If Anesthesia type is provided, select it in modal combobox index 4
     if anesthesia_type:
         mapped_anes = map_anesthesia(anesthesia_type)
         select_vs_combobox_option(page, "#vs7__combobox", mapped_anes, modal_index=4)
 
-    # 4. Click the '+' button to add professional to the table
-    # In codegen: page.get_by_role("button").nth(4).click()
+    # 4. Click the '+' button inside .parte-quirurgico-create (icon="icon-plus") and verify row added
     try:
-        add_btn = page.get_by_role("button").nth(4)
-        add_btn.click()
-        page.wait_for_timeout(600)
-        log(f"Profesional [{role_label}] {person_name} agregado correctamente.")
-        return True
+        add_btn = page.locator('.parte-quirurgico-create button[icon="icon-plus"]')
+        if add_btn.count() == 0:
+            add_btn = page.locator(".parte-quirurgico-create button.vs-button-border").filter(
+                has_not_text=re.compile(r"Guardar|Salir", re.I)
+            )
+        add_btn.first.click()
+
+        added = False
+        for _ in range(5):
+            page.wait_for_timeout(450)
+            curr = get_existing_professionals_in_modal(page)
+            if role_label in curr:
+                added = True
+                break
+
+        if added:
+            log(f"Profesional [{role_label}] {person_name} agregado correctamente.")
+            return True
+        log(f"Advertencia: Se pulsó '+' pero [{role_label}] {person_name} no apareció en la tabla del modal.")
+        return False
     except Exception as e:
         log(f"Error al presionar botón agregar profesional: {e}")
         return False
@@ -448,7 +555,9 @@ def get_existing_professionals_in_modal(page) -> dict:
     """
     existing = {}
     try:
-        rows = page.locator("tr.vs-tr, table tr")
+        rows = page.locator(".parte-quirurgico-create tr.vs-tr, .parte-quirurgico-create table tr")
+        if rows.count() == 0:
+            rows = page.locator("tr.vs-tr, table tr")
         for i in range(rows.count()):
             txt = rows.nth(i).inner_text().strip()
             for r in ["Espe.", "Anes.", "Ayu. 1", "Ayu 2"]:
@@ -475,7 +584,11 @@ def sync_professionals_in_modal(page, payload: dict):
     ]
 
     for role_label, desired_name, desired_lic in desired_roles:
-        desired_words = [normalize_str(w) for w in (desired_name or "").replace("Dr.", "").replace("Dra.", "").replace(",", " ").split() if len(w) >= 3]
+        desired_words = [
+            normalize_str(w)
+            for w in re.sub(r'\b(?:dr|dra|lic|med|enf)\.?\b', ' ', desired_name or "", flags=re.IGNORECASE).replace(",", " ").split()
+            if len(w) >= 3 and normalize_str(w) not in STOPWORDS
+        ]
         current_entry = existing.get(role_label)
 
         if not desired_name:
@@ -486,7 +599,7 @@ def sync_professionals_in_modal(page, payload: dict):
                     del_btn = current_entry["row"].locator("svg.feather-trash-2, svg, button, i").last
                     if del_btn.count() > 0:
                         del_btn.click()
-                        page.wait_for_timeout(500)
+                        _confirm_delete_dialog_if_present(page)
                 except Exception as e:
                     log(f"No se pudo eliminar fila de {role_label}: {e}")
             continue
@@ -494,7 +607,13 @@ def sync_professionals_in_modal(page, payload: dict):
         # Check if already present and matches
         if current_entry:
             curr_txt = current_entry["text"]
-            if any(w in curr_txt for w in desired_words):
+            curr_words = set(re.sub(r'[^A-Z0-9\s]', ' ', curr_txt).split())
+            primary_desired = desired_words[0] if desired_words else ""
+            extra_desired = desired_words[1:]
+            lic_hit = bool(desired_lic and str(desired_lic).strip() in curr_words)
+            given_hit = bool(not extra_desired or any(t in curr_words for t in extra_desired))
+            same_person = lic_hit or bool(_fuzzy_surname_match(primary_desired, curr_words, given_hit))
+            if same_person:
                 log(f"Rol [{role_label}] ya tiene cargado a {desired_name}. Sin cambios.")
                 continue
             else:
@@ -504,55 +623,156 @@ def sync_professionals_in_modal(page, payload: dict):
                     del_btn = current_entry["row"].locator("svg.feather-trash-2, svg, button, i").last
                     if del_btn.count() > 0:
                         del_btn.click()
-                        page.wait_for_timeout(500)
+                        _confirm_delete_dialog_if_present(page)
                 except Exception as e:
                     log(f"Advertencia eliminando profesional previo en {role_label}: {e}")
 
         # Add desired professional with explicit role selection
-        search_and_add_professional(page, role_label, desired_name, desired_lic)
+        added = search_and_add_professional(page, role_label, desired_name, desired_lic)
+        if role_label == "Espe." and not added:
+            raise RuntimeError(
+                f"No se pudo cargar al especialista obligatorio '{desired_name}' en la tabla de GlobalApp."
+            )
 
-def find_existing_surgery_in_globalapp(page, dni: str, patient_name: str, surgery_date: str, specialty: str) -> bool:
-    """
-    Searches in Quirofanos list by patient DNI and surgery date.
-    If found, selects the row and clicks 'Modificar', returning True.
-    """
-    log(f"Buscando cirugía existente en Globalapp para DNI {dni} en fecha {surgery_date}...")
-    try:
-        # 1. Fill patient DNI in first search box
-        search_box = page.get_by_role("textbox").first
-        search_box.click()
-        search_box.fill("")
-        page.wait_for_timeout(200)
-        search_box.fill(str(dni).strip())
-        page.wait_for_timeout(1500)
-
-        # Click patient suggestion with strict double check (DNI + Name tokens)
-        matched_opt = None
-        discrepancy_err = None
-        suggestions = page.locator("li, div, span").filter(has_text="- ")
-        for i in range(min(suggestions.count(), 30)):
-            txt = suggestions.nth(i).inner_text().strip()
+def _poll_patient_suggestion(page, scope_prefix: str, dni: str, patient_name: str, max_attempts: int = 10):
+    """Polls clickable autocomplete options (.gmed-search-suggest .cursor-pointer) returning (option_locator, text, discrepancy_msg)."""
+    primary_sel = (
+        f"{scope_prefix} .gmed-search-suggest .cursor-pointer"
+        if scope_prefix
+        else ".gmed-search-suggest .cursor-pointer"
+    )
+    fallback_sel = (
+        f"{scope_prefix} .animate > div, {scope_prefix} [role='option']"
+        if scope_prefix
+        else ".animate > div, [role='option']"
+    )
+    discrepancy_msg = None
+    for _ in range(max_attempts):
+        page.wait_for_timeout(500)
+        suggestions = page.locator(primary_sel).filter(has_text="- ")
+        if suggestions.count() == 0:
+            suggestions = page.locator(fallback_sel).filter(has_text="- ")
+        count = min(suggestions.count(), 30)
+        for i in range(count):
+            opt = suggestions.nth(i)
+            try:
+                if not opt.is_visible():
+                    continue
+                txt = opt.inner_text().strip()
+            except Exception:
+                continue
             if "\n" in txt or len(txt) > 100:
                 continue
             is_match, reason, msg = validate_patient_identity(dni, patient_name, txt)
             if is_match:
-                matched_opt = suggestions.nth(i)
-                break
+                return opt, txt, None
             elif reason == "DISCREPANCY":
-                discrepancy_err = msg
+                discrepancy_msg = msg
+        if discrepancy_msg:
+            return None, None, discrepancy_msg
+    return None, None, None
 
-        if matched_opt:
-            matched_opt.click()
-            page.wait_for_timeout(400)
-        elif discrepancy_err:
-            log(f"[Globalapp] {discrepancy_err}")
-            return False
 
-        # 2. Set Desde / Hasta dates via Flatpickr JS API (reliable across any month/year)
+def _submit_and_verify_parte_save(page, is_create: bool):
+    """Clicks Guardar inside .parte-quirurgico-create and verifies the modal closed and HTTP save succeeded."""
+    save_net = {"status": None, "body": ""}
+
+    def on_save_resp(resp):
+        if "parte-quirurgico/create" in resp.url or "parte-quirurgico/update" in resp.url:
+            save_net["status"] = resp.status
+            try:
+                save_net["body"] = resp.text()[:300]
+            except Exception:
+                pass
+
+    page.on("response", on_save_resp)
+    try:
+        modal = page.locator(".parte-quirurgico-create")
+        guardar_btn = modal.get_by_role("button", name="Guardar")
+        if guardar_btn.count() == 0:
+            guardar_btn = page.get_by_role("button", name="Guardar")
+        guardar_btn.first.click()
+
+        for _ in range(18):
+            page.wait_for_timeout(450)
+            modal_visible = False
+            try:
+                modal_visible = modal.is_visible()
+            except Exception:
+                modal_visible = False
+
+            if not modal_visible:
+                if save_net["status"] is not None and save_net["status"] >= 400:
+                    raise RuntimeError(f"GlobalApp devolvió HTTP {save_net['status']} al guardar: {save_net['body']}")
+                return
+
+            dlg = page.locator(".vs-dialog, [role='dialog']")
+            if dlg.count() > 0 and dlg.first.is_visible():
+                cancel_btn = dlg.first.locator("button").filter(has_text=re.compile(r"Cancelar|Cancel|\bNo\b", re.I))
+                accept_btn = dlg.first.locator("button").filter(has_text=re.compile(r"Aceptar|Accept|Confirmar|S[ií]", re.I))
+                if cancel_btn.count() > 0 and accept_btn.count() > 0:
+                    accept_btn.first.click()
+                    page.wait_for_timeout(600)
+                    if modal.is_visible():
+                        g2 = modal.get_by_role("button", name="Guardar")
+                        if g2.count() > 0 and g2.first.is_visible():
+                            g2.first.click()
+                    continue
+                dlg_msg = _extract_globalapp_modal_error(page)
+                if dlg_msg:
+                    raise RuntimeError(f"GlobalApp rechazó el guardado: {dlg_msg}")
+
+        if save_net["status"] is not None and save_net["status"] >= 400:
+            raise RuntimeError(f"GlobalApp devolvió HTTP {save_net['status']} al guardar: {save_net['body']}")
+
+        if modal.is_visible():
+            dlg_msg = _extract_globalapp_modal_error(page)
+            action_txt = "crear" if is_create else "actualizar"
+            raise RuntimeError(
+                f"El modal de GlobalApp permaneció abierto tras intentar {action_txt} el parte"
+                + (f": {dlg_msg}" if dlg_msg else ".")
+            )
+    finally:
+        try:
+            page.remove_listener("response", on_save_resp)
+        except Exception:
+            pass
+
+
+def _row_matches_patient(row_text: str, dni: str, patient_name: str) -> bool:
+    """Returns True only when a GlobalApp grid row strictly belongs to the target patient (by DNI or surname+name tokens)."""
+    norm_row = normalize_str(row_text)
+    if not norm_row or "NO HAY DATOS" in norm_row:
+        return False
+    has_dni_match, reason, _ = validate_patient_identity(dni, patient_name, row_text)
+    if has_dni_match:
+        return True
+    if reason == "DISCREPANCY":
+        return False
+    target_tokens = extract_name_tokens(patient_name)
+    if not target_tokens:
+        return False
+    row_tokens = extract_name_tokens(norm_row)
+    ordered_tokens = [
+        w
+        for w in re.sub(r'[^A-Z\s]', ' ', normalize_str(patient_name)).split()
+        if len(w) >= 3 and w not in STOPWORDS
+    ]
+    primary_surname = ordered_tokens[0] if ordered_tokens else ""
+    if primary_surname and primary_surname not in row_tokens:
+        return False
+    return len(target_tokens.intersection(row_tokens)) >= min(2, len(target_tokens))
+
+
+def find_existing_surgery_in_globalapp(page, dni: str, patient_name: str, surgery_date: str, specialty: str) -> bool:
+    """
+    Searches in Quirofanos list by patient DNI and surgery date.
+    Requires both a selectable patient filter match and row-level patient verification before clicking 'Modificar'.
+    """
+    log(f"Buscando cirugía existente en Globalapp para DNI {dni} en fecha {surgery_date}...")
+    try:
+        # 1. Set Desde / Hasta dates ONLY via Flatpickr inputs (before filling patient filter so .vs-inputx isn't touched)
         target_iso = surgery_date[:10]
-        dt = datetime.strptime(target_iso, "%Y-%m-%d")
-        ddmmyyyy = dt.strftime("%d/%m/%Y")
-
         page.evaluate("""(args) => {
             const fps = document.querySelectorAll('.flatpickr-input');
             fps.forEach(fp => {
@@ -560,32 +780,58 @@ def find_existing_surgery_in_globalapp(page, dni: str, patient_name: str, surger
                     fp._flatpickr.setDate(args.iso, true);
                 }
             });
-            const visibleInputs = document.querySelectorAll('input.vs-inputx.w-full');
-            visibleInputs.forEach(inp => {
-                inp.value = args.dmy;
-                inp.dispatchEvent(new Event('input', { bubbles: true }));
-                inp.dispatchEvent(new Event('change', { bubbles: true }));
-            });
-        }""", {"iso": target_iso, "dmy": ddmmyyyy})
+        }""", {"iso": target_iso})
+        page.wait_for_timeout(300)
+
+        # 2. Fill patient DNI in first search box and click the actual suggestion item (.cursor-pointer)
+        search_box = page.get_by_role("textbox").first
+        search_box.click()
+        search_box.fill("")
+        page.wait_for_timeout(200)
+        search_box.fill(str(dni).strip())
+
+        matched_opt, matched_txt, discrepancy_err = _poll_patient_suggestion(page, "", dni, patient_name, max_attempts=10)
+        if discrepancy_err:
+            log(f"[Globalapp] {discrepancy_err}")
+            return False
+        if not matched_opt:
+            log(f"[Globalapp] No se seleccionó sugerencia de paciente en filtro para DNI {dni}; omitiendo búsqueda previa por seguridad.")
+            return False
+
+        matched_opt.click()
         page.wait_for_timeout(500)
 
         # 3. Click Buscar
         page.get_by_role("button", name=" Buscar").click()
         page.wait_for_timeout(2000)
 
-        # 4. Check if row appears in grid
+        # 4. Verify grid row strictly belongs to target patient before opening Modificar
         service_name = map_specialty_service(specialty)
-        cell = page.get_by_role("gridcell", name=service_name)
-        if cell.count() == 0:
-            # Fallback: any gridcell with patient name or TRAUMATOLOGIA
-            cell = page.get_by_role("gridcell", name="TRAUMATOLOGIA")
+        rows = page.locator("tbody tr, tr.vs-tr, [role='row']")
+        matched_row = None
+        fallback_row = None
+        for idx in range(rows.count()):
+            row = rows.nth(idx)
+            try:
+                rtxt = row.inner_text().strip()
+            except Exception:
+                continue
+            norm_r = normalize_str(rtxt)
+            if ("QUIROFANO" in norm_r and "ESPE" in norm_r and "PACIENTE" in norm_r) or not _row_matches_patient(rtxt, dni, patient_name):
+                continue
+            if service_name in norm_r:
+                matched_row = row
+                break
+            if fallback_row is None:
+                fallback_row = row
 
-        if cell.count() > 0:
-            cell.first.click()
+        chosen_row = matched_row or fallback_row
+        if chosen_row is not None:
+            chosen_row.click()
             page.wait_for_timeout(400)
             page.get_by_role("button", name=" Modificar").click()
             page.wait_for_timeout(2000)
-            log("Cirugía localizada en Globalapp y abierta en modo Modificar.")
+            log(f"Cirugía localizada para {matched_txt or patient_name} y abierta en modo Modificar.")
             return True
 
         log("No se encontró cirugía previa para esa fecha/paciente en Globalapp.")
@@ -616,26 +862,19 @@ def create_new_surgery_in_globalapp(page, payload: dict) -> bool:
     if not search_term:
         raise RuntimeError("No se proporcionó DNI del paciente para dar de alta la cirugía en Globalapp.")
 
-    pat_input = page.get_by_role("textbox").nth(1)
+    modal_pat = page.locator(".parte-quirurgico-create .gmed-search-suggest input.vs-inputx")
+    pat_input = modal_pat.first if modal_pat.count() > 0 else page.get_by_role("textbox").nth(1)
     pat_input.click()
     pat_input.fill(search_term)
-    page.wait_for_timeout(1500)
 
-    matched_pat_txt = None
-    discrepancy_msg = None
-    suggestions = page.locator(".parte-quirurgico-create li, .parte-quirurgico-create div, .parte-quirurgico-create span").filter(has_text="- ")
-    for i in range(min(suggestions.count(), 30)):
-        txt = suggestions.nth(i).inner_text().strip()
-        if "\n" in txt or len(txt) > 100:
-            continue
-        is_match, reason, msg = validate_patient_identity(dni, patient_name, txt)
-        if is_match:
-            matched_pat_txt = txt
-            break
-        elif reason == "DISCREPANCY":
-            discrepancy_msg = msg
+    matched_pat_opt, matched_pat_txt, discrepancy_msg = _poll_patient_suggestion(
+        page, ".parte-quirurgico-create", dni, patient_name, max_attempts=10
+    )
 
-    if matched_pat_txt:
+    if matched_pat_opt:
+        matched_pat_opt.click()
+        page.wait_for_timeout(600)
+    elif matched_pat_txt:
         page.locator(".parte-quirurgico-create").get_by_text(matched_pat_txt, exact=True).last.click()
         page.wait_for_timeout(600)
     elif discrepancy_msg:
@@ -650,7 +889,11 @@ def create_new_surgery_in_globalapp(page, payload: dict) -> bool:
 
     # 3. Select Servicio / Patología (TRAUMATOLOGIA by default)
     target_service = map_specialty_service(specialty)
-    page.get_by_role("button").nth(2).click()
+    pat_search_btn = page.locator(".parte-quirurgico-create button.vs-button-primary.vs-button-filled").first
+    if pat_search_btn.count() > 0:
+        pat_search_btn.click()
+    else:
+        page.get_by_role("button").nth(2).click()
     page.wait_for_timeout(1200)
     page.get_by_role("gridcell", name=target_service).first.click()
     page.wait_for_timeout(300)
@@ -687,20 +930,8 @@ def create_new_surgery_in_globalapp(page, payload: dict) -> bool:
     # 8. Add Specialist (Espe.) + any other professionals already present in payload
     sync_professionals_in_modal(page, payload)
 
-    # 9. Save surgery
-    page.get_by_role("button", name="Guardar").click()
-    page.wait_for_timeout(1200)
-
-    # Handle optional confirmation popup ("Aceptar") if Globalapp shows a warning
-    aceptar_btn = page.get_by_role("button", name="Aceptar")
-    if aceptar_btn.count() > 0 and aceptar_btn.first.is_visible():
-        aceptar_btn.first.click()
-        page.wait_for_timeout(800)
-        # If modal is still open after warning, click Guardar again
-        guardar_btn = page.get_by_role("button", name="Guardar")
-        if guardar_btn.count() > 0 and guardar_btn.first.is_visible():
-            guardar_btn.first.click()
-            page.wait_for_timeout(1200)
+    # 9. Save surgery and verify modal actually closed without rejection
+    _submit_and_verify_parte_save(page, is_create=True)
 
     log("Cirugía dada de alta exitosamente en Globalapp.")
     return True
@@ -762,14 +993,8 @@ def update_existing_surgery_in_globalapp(page, payload: dict) -> bool:
     # 6. Review & Sync Professionals (Espe., Anes., Ayu. 1, Ayu 2)
     sync_professionals_in_modal(page, payload)
 
-    # 7. Save changes
-    page.get_by_role("button", name="Guardar").click()
-    page.wait_for_timeout(1500)
-
-    aceptar_btn = page.get_by_role("button", name="Aceptar")
-    if aceptar_btn.count() > 0 and aceptar_btn.first.is_visible():
-        aceptar_btn.first.click()
-        page.wait_for_timeout(800)
+    # 7. Save changes and verify modal actually closed without rejection
+    _submit_and_verify_parte_save(page, is_create=False)
 
     log("Cirugía actualizada y sincronizada con éxito en Globalapp.")
     return True

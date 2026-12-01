@@ -385,6 +385,21 @@ const UserModal: React.FC<UserModalProps> = ({
                                 </p>
                             </div>
 
+                            <label className="flex items-start gap-3 cursor-pointer group pt-2 border-t border-blue-200/60">
+                                <input
+                                    type="checkbox"
+                                    className="mt-0.5 size-4 rounded border-blue-300 text-slate-900 focus:ring-slate-700 cursor-pointer"
+                                    checked={!!newUser.has_direccion_permissions}
+                                    onChange={e => setNewUser({ ...newUser, has_direccion_permissions: e.target.checked })}
+                                />
+                                <div className="flex flex-col">
+                                    <span className="text-xs font-bold text-slate-900 group-hover:text-blue-800 transition-colors uppercase tracking-tight">Otorgar permisos de Dirección</span>
+                                    <span className="text-[10px] text-blue-700 leading-normal">
+                                        Habilita acceso completo a todas las secciones y acciones de Dirección manteniendo su perfil Médico.
+                                    </span>
+                                </div>
+                            </label>
+
                             {setNewUserGlobalappPatologia && (
                                 <div className="pt-2 border-t border-blue-200/60">
                                     <div className="flex items-center justify-between mb-1.5">

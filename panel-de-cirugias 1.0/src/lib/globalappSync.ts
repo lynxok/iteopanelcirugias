@@ -208,6 +208,99 @@ export async function logGlobalappAudit({
     }
 }
 
+/** Persists a sync job into globalapp_sync_queue for atomic single-PC claim and notifies active bridges via broadcast. */
+async function enqueueAndNotifyBridge({
+    surgeryId,
+    action,
+    payload,
+    requestId,
+    delegatedMode,
+    delegatedDescription,
+    queuedDescription
+}: {
+    surgeryId: string;
+    action: GlobalappSyncPayload['action'];
+    payload: GlobalappSyncPayload;
+    requestId: string;
+    delegatedMode: string;
+    delegatedDescription: string;
+    queuedDescription: string;
+}): Promise<{ success: boolean; delegated?: boolean; queued?: boolean; mode?: string; error?: string }> {
+    let queueId: string | null = null;
+    try {
+        const { data: qRow, error: qErr } = await supabase
+            .from('globalapp_sync_queue')
+            .insert({
+                surgery_id: surgeryId,
+                action,
+                payload,
+                status: 'pending'
+            })
+            .select('id')
+            .maybeSingle();
+        if (!qErr && qRow?.id) {
+            queueId = qRow.id;
+        }
+    } catch (qEx) {
+        console.warn('[GlobalappSync] No se pudo insertar en globalapp_sync_queue:', qEx);
+    }
+
+    let bridgeOnline = false;
+    try {
+        const { data: bridgeRow } = await supabase
+            .from('globalapp_bridge_status')
+            .select('last_seen')
+            .eq('id', 'default')
+            .maybeSingle();
+        bridgeOnline = bridgeRow?.last_seen
+            ? (Date.now() - new Date(bridgeRow.last_seen).getTime()) < 3 * 60 * 1000
+            : false;
+    } catch {
+        // Fallback: still attempt broadcast if queue insert failed
+    }
+
+    if (bridgeOnline || !queueId) {
+        try {
+            const channel = supabase.channel('globalapp-sync-bridge');
+            await channel.send({
+                type: 'broadcast',
+                event: 'RUN_GLOBALAPP_SYNC',
+                payload: {
+                    requestId,
+                    queueId,
+                    syncPayload: payload
+                }
+            });
+            await logGlobalappAudit({
+                surgeryId,
+                userName: 'Sistema Globalapp (Web/Tablet)',
+                auditAction: 'SYNC_GLOBALAPP_DELEGATED',
+                syncAction: action,
+                payload,
+                result: { success: true, delegated: true, mode: delegatedMode, queueId },
+                description: delegatedDescription
+            });
+            return { success: true, delegated: true, mode: delegatedMode };
+        } catch (bErr: any) {
+            if (!queueId) {
+                return { success: false, error: `Error delegando a PC de Quirófano: ${bErr?.message || bErr}` };
+            }
+        }
+    }
+
+    await logGlobalappAudit({
+        surgeryId,
+        userName: 'Sistema Globalapp (Web/Tablet)',
+        auditAction: 'SYNC_GLOBALAPP_QUEUED',
+        syncAction: action,
+        payload,
+        result: { success: true, queued: true, mode: 'queued_for_bridge', queueId },
+        description: queuedDescription
+    });
+
+    return { success: true, queued: true, mode: 'queued_for_bridge' };
+}
+
 export async function triggerGlobalappSync(
     surgeryId: string,
     action: 'start' | 'finish' | 'sync' | 'arco_en_c_only' | 'arco_en_c_revert',
@@ -281,31 +374,16 @@ export async function triggerGlobalappSync(
             }
         }
 
-        // Si se ejecuta desde Web/Tablet sin Electron directo: delegar a la PC de Quirófano mediante Supabase Broadcast
-        try {
-            console.log('[GlobalappSync] Delegando Arco en C a PC Quirófano vía Supabase Broadcast (con PAC)...', syncPayload);
-            const channel = supabase.channel('globalapp-sync-bridge');
-            await channel.send({
-                type: 'broadcast',
-                event: 'RUN_GLOBALAPP_SYNC',
-                payload: {
-                    requestId: `arco-en-c-${surgeryId}-${Date.now()}`,
-                    syncPayload
-                }
-            });
-            await logGlobalappAudit({
-                surgeryId,
-                userName: 'Sistema Globalapp (Web/Tablet)',
-                auditAction: 'SYNC_GLOBALAPP_DELEGATED',
-                syncAction: 'arco_en_c_only',
-                payload: syncPayload,
-                result: { success: true, delegated: true, mode: 'delegated_to_pc' },
-                description: `Arco en C delegado a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`
-            });
-            return { success: true, delegated: true, mode: 'delegated_to_pc' };
-        } catch (err: any) {
-            return { success: false, error: `Error delegando a PC de Quirófano: ${err.message}` };
-        }
+        console.log('[GlobalappSync] Delegando Arco en C a PC Quirófano vía cola/broadcast (con PAC)...', syncPayload);
+        return enqueueAndNotifyBridge({
+            surgeryId,
+            action: 'arco_en_c_only',
+            payload: syncPayload,
+            requestId: `arco-en-c-${surgeryId}-${Date.now()}`,
+            delegatedMode: 'delegated_to_pc',
+            delegatedDescription: `Arco en C delegado a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`,
+            queuedDescription: `Arco en C encolado para ${payload.patientName} (DNI ${payload.patientDni}): esperando puente Electron.`
+        });
     }
 
     // A2. Reversión / Eliminación de Arco en C (disparada tras destildar el checkbox)
@@ -351,30 +429,16 @@ export async function triggerGlobalappSync(
             }
         }
 
-        try {
-            console.log('[GlobalappSync] Delegando eliminación de Arco en C a PC Quirófano...', syncPayload);
-            const channel = supabase.channel('globalapp-sync-bridge');
-            await channel.send({
-                type: 'broadcast',
-                event: 'RUN_GLOBALAPP_SYNC',
-                payload: {
-                    requestId: `arco-en-c-revert-${surgeryId}-${Date.now()}`,
-                    syncPayload
-                }
-            });
-            await logGlobalappAudit({
-                surgeryId,
-                userName: 'Sistema Globalapp (Web/Tablet)',
-                auditAction: 'SYNC_GLOBALAPP_DELEGATED',
-                syncAction: 'arco_en_c_revert',
-                payload: syncPayload,
-                result: { success: true, delegated: true, mode: 'delegated_to_pc' },
-                description: `Reversión de Arco en C delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`
-            });
-            return { success: true, delegated: true, mode: 'delegated_to_pc' };
-        } catch (err: any) {
-            return { success: false, error: `Error delegando a PC de Quirófano: ${err.message}` };
-        }
+        console.log('[GlobalappSync] Delegando eliminación de Arco en C a PC Quirófano...', syncPayload);
+        return enqueueAndNotifyBridge({
+            surgeryId,
+            action: 'arco_en_c_revert',
+            payload: syncPayload,
+            requestId: `arco-en-c-revert-${surgeryId}-${Date.now()}`,
+            delegatedMode: 'delegated_to_pc',
+            delegatedDescription: `Reversión de Arco en C delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`,
+            queuedDescription: `Reversión de Arco en C encolada para ${payload.patientName} (DNI ${payload.patientDni}): esperando puente Electron.`
+        });
     }
 
     // B. Sincronización completa (start, finish, sync al guardar ficha)
@@ -426,14 +490,14 @@ export async function triggerGlobalappSync(
                         });
                     }).catch(console.error);
                 } else {
-                    const channel = supabase.channel('globalapp-sync-bridge');
-                    channel.send({
-                        type: 'broadcast',
-                        event: 'RUN_GLOBALAPP_SYNC',
-                        payload: {
-                            requestId: `arco-en-c-check-${surgeryId}-${Date.now()}`,
-                            syncPayload: arcoPayload
-                        }
+                    enqueueAndNotifyBridge({
+                        surgeryId,
+                        action: 'arco_en_c_only',
+                        payload: arcoPayload,
+                        requestId: `arco-en-c-check-${surgeryId}-${Date.now()}`,
+                        delegatedMode: 'delegated_to_pc',
+                        delegatedDescription: `Verificación Arco en C post-sync delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`,
+                        queuedDescription: `Verificación Arco en C post-sync encolada para ${payload.patientName} (DNI ${payload.patientDni}).`
                     }).catch(console.error);
                 }
             } else if (!payload.arcoEnC && payload.arcoEnCSynced) {
@@ -464,14 +528,14 @@ export async function triggerGlobalappSync(
                         });
                     }).catch(console.error);
                 } else {
-                    const channel = supabase.channel('globalapp-sync-bridge');
-                    channel.send({
-                        type: 'broadcast',
-                        event: 'RUN_GLOBALAPP_SYNC',
-                        payload: {
-                            requestId: `arco-en-c-revert-${surgeryId}-${Date.now()}`,
-                            syncPayload: revertPayload
-                        }
+                    enqueueAndNotifyBridge({
+                        surgeryId,
+                        action: 'arco_en_c_revert',
+                        payload: revertPayload,
+                        requestId: `arco-en-c-revert-${surgeryId}-${Date.now()}`,
+                        delegatedMode: 'delegated_to_pc',
+                        delegatedDescription: `Reversión Arco en C post-sync delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`,
+                        queuedDescription: `Reversión Arco en C post-sync encolada para ${payload.patientName} (DNI ${payload.patientDni}).`
                     }).catch(console.error);
                 }
             }
@@ -540,58 +604,14 @@ export async function triggerGlobalappSync(
         }
     }
 
-    // 3. Web/Tablet fallback: delegate via Broadcast if PC Quirófano bridge is online, otherwise queue
-    try {
-        const { data: bridgeRow } = await supabase
-            .from('globalapp_bridge_status')
-            .select('last_seen')
-            .eq('id', 'default')
-            .maybeSingle();
-        const bridgeOnline = bridgeRow?.last_seen
-            ? (Date.now() - new Date(bridgeRow.last_seen).getTime()) < 3 * 60 * 1000
-            : false;
-
-        if (bridgeOnline) {
-            const channel = supabase.channel('globalapp-sync-bridge');
-            await channel.send({
-                type: 'broadcast',
-                event: 'RUN_GLOBALAPP_SYNC',
-                payload: {
-                    requestId: `sync-${action}-${surgeryId}-${Date.now()}`,
-                    syncPayload: payload
-                }
-            });
-            await logGlobalappAudit({
-                surgeryId,
-                userName: 'Sistema Globalapp (Web/Tablet)',
-                auditAction: 'SYNC_GLOBALAPP_DELEGATED',
-                syncAction: action,
-                payload,
-                result: { success: true, delegated: true, mode: 'delegated_to_pc_fallback' },
-                description: `Sincronización Globalapp (${action.toUpperCase()}) delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`
-            });
-            return { success: true, delegated: true, mode: 'delegated_to_pc_fallback' };
-        }
-    } catch (bErr) {
-        console.warn('[GlobalappSync] Error verificando puente PC Quirófano, encolando:', bErr);
-    }
-
-    await supabase.from('globalapp_sync_queue').insert({
-        surgery_id: surgeryId,
+    // 3. Web/Tablet fallback: enqueue atomically in globalapp_sync_queue and notify PC Quirófano via Broadcast
+    return enqueueAndNotifyBridge({
+        surgeryId,
         action,
         payload,
-        status: 'pending'
+        requestId: `sync-${action}-${surgeryId}-${Date.now()}`,
+        delegatedMode: 'delegated_to_pc_fallback',
+        delegatedDescription: `Sincronización Globalapp (${action.toUpperCase()}) delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`,
+        queuedDescription: `Sincronización Globalapp (${action.toUpperCase()}) encolada para ${payload.patientName} (DNI ${payload.patientDni}): Cloud no disponible, esperando puente Electron.`
     });
-
-    await logGlobalappAudit({
-        surgeryId,
-        userName: 'Sistema Globalapp (Web/Tablet)',
-        auditAction: 'SYNC_GLOBALAPP_QUEUED',
-        syncAction: action,
-        payload,
-        result: { success: true, queued: true, mode: 'queued_for_bridge' },
-        description: `Sincronización Globalapp (${action.toUpperCase()}) encolada para ${payload.patientName} (DNI ${payload.patientDni}): Cloud no disponible, esperando puente Electron.`
-    });
-
-    return { success: true, queued: true, mode: 'queued_for_bridge' };
 }
