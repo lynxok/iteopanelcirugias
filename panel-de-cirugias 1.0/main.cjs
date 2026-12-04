@@ -1593,6 +1593,91 @@ ipcMain.handle('run-globalapp-scraper', async (event, payload) => {
     return nextRun;
 });
 
+// --- LOGIN GLOBALAPP EN VENTANA ELECTRON (2026-12-04) ---
+// Cloudflare Turnstile rechaza el Chrome de Playwright aunque tilde un humano. Este login se hace en un
+// BrowserWindow común (sin CDP/automatización): el operador escribe y resuelve la verificación; al entrar
+// se toma la cookie `token` y se guarda en globalapp_session.json para que Playwright/keep-alive la reutilicen.
+let globalappLoginWindow = null;
+ipcMain.handle('globalapp-electron-login', async () => {
+    if (globalappLoginWindow && !globalappLoginWindow.isDestroyed()) {
+        globalappLoginWindow.show();
+        globalappLoginWindow.focus();
+        return { success: false, error: 'Ya hay una ventana de login de GlobalApp abierta.' };
+    }
+    const ses = session.fromPartition('persist:globalapp-login');
+    try {
+        const old = await ses.cookies.get({ name: 'token' });
+        for (const c of old) {
+            const host = (c.domain || '').replace(/^\./, '');
+            await ses.cookies.remove(`https://${host}${c.path || '/'}`, 'token').catch(() => {});
+        }
+    } catch { /* ignore */ }
+
+    return new Promise((resolve) => {
+        let done = false;
+        const win = new BrowserWindow({
+            width: 1100,
+            height: 800,
+            title: 'Ingreso a GlobalApp',
+            parent: mainWindow || undefined,
+            autoHideMenuBar: true,
+            webPreferences: { partition: 'persist:globalapp-login', contextIsolation: true, nodeIntegration: false, sandbox: true }
+        });
+        globalappLoginWindow = win;
+        win.loadURL('https://er.globalapp.ar/login');
+
+        const finish = (result) => {
+            if (done) return;
+            done = true;
+            clearInterval(poll);
+            clearTimeout(timeout);
+            globalappLoginWindow = null;
+            if (!win.isDestroyed()) win.close();
+            resolve(result);
+        };
+
+        const poll = setInterval(async () => {
+            if (win.isDestroyed()) return;
+            try {
+                const url = win.webContents.getURL() || '';
+                if (url.includes('/login')) return;
+                const cookies = (await ses.cookies.get({})).filter((c) => (c.domain || '').includes('globalapp.ar'));
+                const tokenCookie = cookies.find((c) => c.name === 'token' && c.value);
+                if (!tokenCookie) return;
+                const now = Date.now() / 1000;
+                const sameSiteMap = { strict: 'Strict', lax: 'Lax', no_restriction: 'None' };
+                const state = {
+                    cookies: cookies.map((c) => ({
+                        name: c.name,
+                        value: c.value,
+                        domain: c.domain,
+                        path: c.path || '/',
+                        httpOnly: !!c.httpOnly,
+                        secure: !!c.secure,
+                        expires: c.expirationDate || -1,
+                        ...(sameSiteMap[c.sameSite] ? { sameSite: sameSiteMap[c.sameSite] } : {})
+                    })),
+                    origins: [],
+                    saved_at: now,
+                    login_at: now,
+                    last_alive_at: now,
+                    reused_count: 0,
+                    token_cookie: `token=${tokenCookie.value}`
+                };
+                const baseDir = path.join(process.env.LOCALAPPDATA || os.homedir(), 'PanelCirugias');
+                fs.mkdirSync(baseDir, { recursive: true });
+                fs.writeFileSync(path.join(baseDir, 'globalapp_session.json'), JSON.stringify(state), 'utf-8');
+                finish({ success: true, mode: 'login_electron', sessionToken: `token=${tokenCookie.value}` });
+            } catch (err) {
+                console.warn('[GlobalappLogin] Error leyendo cookies:', err);
+            }
+        }, 1000);
+
+        const timeout = setTimeout(() => finish({ success: false, authRequired: true, error: 'Tiempo de espera agotado (5 min) para el ingreso a GlobalApp.' }), 5 * 60 * 1000);
+        win.on('closed', () => finish({ success: false, authRequired: true, error: 'Ventana de ingreso a GlobalApp cerrada sin completar el login.' }));
+    });
+});
+
 // --- TRÍPTICOS SCRAPER & SYNC ENGINE HANDLERS ---
 let activeTripticosProcess = null;
 

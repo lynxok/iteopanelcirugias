@@ -5,6 +5,9 @@
     * Nuevo flag `GLOBALAPP_CLOUD_DIRECT = false`: Web/Tablet ya no invocan la Edge `globalapp-sync` (IPs de Supabase `sa-east-1` reciben 429 de Cloudflare); encolan en `globalapp_sync_queue` (`pending_v2`) y la PC Quirófano ejecuta desde la IP fija de la clínica.
 - **Keep-alive de sesión GlobalApp (`globalapp_scraper.py`, `components/GlobalappBackgroundController.tsx`)**:
     * Nueva acción `keepalive`: cada 40 min, si el puente está libre y la sesión vigente, navega con la sesión actual para que GlobalApp renueve el JWT (TTL 3600s) y lo comparte en `cloud_session`. Nunca toca `/login`; si ya venció marca `auth_required`.
+- **Login de GlobalApp en ventana Electron (`main.cjs`, `preload.cjs`, `src/lib/globalappSync.ts`, `globalapp_scraper.py`)**:
+    * El login humano ya no se hace en el Chrome de Playwright (Turnstile lo rechaza aun con intervención humana): el aviso rojo de GlobalApp abre un `BrowserWindow` común (`persist:globalapp-login`); al ingresar se toma la cookie `token`, se escribe `globalapp_session.json` y se comparte en `cloud_session`.
+    * El scraper ya no intenta loguear en `/login`: si la sesión venció, devuelve `authRequired` al instante; el token del archivo siempre pisa al del perfil de Playwright.
 - **Edge `globalapp-sync` v10**: `findPatient()` ya no devuelve falso "Paciente no encontrado" ante 429/5xx/HTML; responde `GlobalApp no disponible (HTTP …)` con `retryable: true`, que el cliente deriva a PC Quirófano.
 
 ## v3.13.40 (2026-11-11)

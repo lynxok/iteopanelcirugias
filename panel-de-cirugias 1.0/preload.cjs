@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     writeFileBase64: (filePath, base64Data) => ipcRenderer.invoke('write-file-base64', filePath, base64Data),
     mergePrequirurgicosPdfs: (destPath, filePaths) => ipcRenderer.invoke('merge-prequirurgicos-pdfs', destPath, filePaths),
     runGlobalappScraper: (payload) => ipcRenderer.invoke('run-globalapp-scraper', payload),
+    globalappElectronLogin: () => ipcRenderer.invoke('globalapp-electron-login'),
     stopGlobalappScraper: () => ipcRenderer.invoke('stop-globalapp-scraper'),
     onGlobalappLog: (callback) => ipcRenderer.on('globalapp-log', (_event, message) => callback(message)),
     onGlobalappAuthState: (callback) => ipcRenderer.on('globalapp-auth-state', (_event, data) => callback(data)),

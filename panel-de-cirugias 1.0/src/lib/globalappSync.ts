@@ -547,6 +547,22 @@ export async function triggerGlobalappInteractiveLogin(): Promise<{ success: boo
     if (!electronAPI?.runGlobalappScraper) {
         return { success: false, error: 'El inicio de sesión visible solo está disponible desde la app de escritorio.' };
     }
+    // Preferir ventana Electron común (Turnstile rechaza el Chrome de Playwright).
+    if (typeof electronAPI.globalappElectronLogin === 'function') {
+        const res = await electronAPI.globalappElectronLogin();
+        if (res?.success && res.sessionToken) {
+            await saveGlobalappCloudSession(res.sessionToken);
+            await setGlobalappAuthState('ok');
+            const jwt = decodeGlobalappJwtMeta(res.sessionToken);
+            await recordGlobalappSessionTelemetry({
+                ...res,
+                sessionTelemetry: { outcome: 'login_manual', hadChallenge: true, detail: 'Login en ventana Electron', ...jwt }
+            }, 'electron');
+        } else if (res?.authRequired) {
+            await setGlobalappAuthState('auth_required', res.error || 'GlobalApp requiere ingreso manual.');
+        }
+        return res;
+    }
     return runLocalGlobalappScraper(electronAPI, {
         surgeryId: 'manual-login',
         action: 'login',

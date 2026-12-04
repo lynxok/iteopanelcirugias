@@ -1294,7 +1294,8 @@ def _restore_globalapp_session(context, session_file: str, cloud_cookie: str = "
                 if not name or not val or "globalapp.ar" not in domain:
                     continue
                 key = (name, domain, c.get("path") or "/")
-                if key in existing_keys:
+                # El token del archivo es siempre el más reciente (Electron login / keep-alive): pisa al del perfil.
+                if key in existing_keys and name != "token":
                     continue
                 cookie_obj = {
                     "name": name,
@@ -1532,6 +1533,12 @@ def _login_globalapp(page, context, user_email: str, user_password: str, diagnos
             emit_auth_event=True,
         )
         return {"outcome": "login_manual", "had_challenge": had_ch}
+
+    # 2026-12-04: Turnstile rechaza este navegador automatizado. Sin sesión válida no se intenta login
+    # (ni automático ni manual en esta ventana): se pide ingreso humano en la ventana Electron del Panel.
+    raise GlobalappAuthRequiredError(
+        "Sesión de GlobalApp vencida: hacé clic en el aviso rojo de GlobalApp del Panel para ingresar en la ventana de login."
+    )
 
     # If GlobalApp already shows a CAPTCHA / human verification widget on /login, do NOT attempt automated submit
     if _has_human_verification_challenge(page):
