@@ -1,5 +1,8 @@
 # CHANGELOG
 
+## v3.13.75 (2026-12-04)
+- Re-publicación con login de GlobalApp en ventana Electron (`main.cjs`, `preload.cjs`) y scraper sin intentos en `/login`; la `v3.13.74` instalada antes no lo incluía.
+
 ## v3.13.74 (2026-12-04)
 - **GlobalApp: todo el tráfico sale por la PC Quirófano (`src/lib/globalappSync.ts`)**:
     * Nuevo flag `GLOBALAPP_CLOUD_DIRECT = false`: Web/Tablet ya no invocan la Edge `globalapp-sync` (IPs de Supabase `sa-east-1` reciben 429 de Cloudflare); encolan en `globalapp_sync_queue` (`pending_v2`) y la PC Quirófano ejecuta desde la IP fija de la clínica.
