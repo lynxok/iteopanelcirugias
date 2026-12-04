@@ -1,6 +1,46 @@
 import React, { useEffect, useState } from 'react';
 import { supabase } from '../src/lib/supabase';
 
+export const LOCAL_ANESTHESIA_OPTION = '__LOCAL_ANESTHESIA__';
+
+export const isLocalAnesthesiaType = (anesthesiaType?: string | null): boolean =>
+    Boolean(anesthesiaType && anesthesiaType.trim().toLowerCase().includes('local'));
+
+export interface AnesthetistOption {
+    id: string;
+    name: string;
+}
+
+export const buildAnesthetistOptions = (
+    doctors: Array<{ id: string; full_name: string; specialty?: string | null }>,
+    users: Array<{ name: string; role: string; doctor_id?: string | null; specialty?: string | null }>,
+    currentAnesthesiologistId?: string | null
+): AnesthetistOption[] => {
+    const anesthetistMap = new Map<string, string>();
+    const activeCurrentId =
+        currentAnesthesiologistId && currentAnesthesiologistId !== LOCAL_ANESTHESIA_OPTION
+            ? currentAnesthesiologistId
+            : '';
+
+    doctors
+        .filter(d => d.specialty === 'Anestesista' || (activeCurrentId !== '' && d.id === activeCurrentId))
+        .forEach(d => {
+            anesthetistMap.set(d.id, d.full_name);
+        });
+
+    users
+        .filter(u => (u.specialty === 'Anestesista' || u.role === 'Anestesista') && u.doctor_id)
+        .forEach(u => {
+            if (u.doctor_id && !anesthetistMap.has(u.doctor_id)) {
+                anesthetistMap.set(u.doctor_id, u.name);
+            }
+        });
+
+    return Array.from(anesthetistMap.entries())
+        .map(([id, name]) => ({ id, name }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+};
+
 export interface StartValidationTarget {
     id: string;
     patient: string;
@@ -9,13 +49,15 @@ export interface StartValidationTarget {
     doctor: string;
     anesthesiologistId?: string;
     anesthetist?: string;
+    anesthesiaType?: string | null;
 }
 
 export interface ValidatedTeamData {
     doctorId: string;
     doctorName: string;
-    anesthesiologistId: string;
+    anesthesiologistId: string | null;
     anesthetistName: string;
+    isLocalAnesthesia: boolean;
     ayudante1: string;
     ayudante2: string;
 }
@@ -81,7 +123,7 @@ const StartSurgeryValidationModal: React.FC<StartSurgeryValidationModalProps> = 
                         .order('name', { ascending: true }),
                     supabase
                         .from('surgeries')
-                        .select('doctor_id, anesthesiologist_id')
+                        .select('doctor_id, anesthesiologist_id, anesthesia_type')
                         .eq('id', surgery.id)
                         .maybeSingle(),
                     supabase
@@ -110,14 +152,30 @@ const StartSurgeryValidationModal: React.FC<StartSurgeryValidationModalProps> = 
                 }
 
                 setDoctorId(sxRes.data?.doctor_id || surgery.doctorId || '');
-                setAnesthesiologistId(sxRes.data?.anesthesiologist_id || surgery.anesthesiologistId || '');
+                if (sxRes.data?.anesthesiologist_id) {
+                    setAnesthesiologistId(sxRes.data.anesthesiologist_id);
+                } else if (isLocalAnesthesiaType(sxRes.data?.anesthesia_type)) {
+                    setAnesthesiologistId(LOCAL_ANESTHESIA_OPTION);
+                } else if (surgery.anesthesiologistId) {
+                    setAnesthesiologistId(surgery.anesthesiologistId);
+                } else if (isLocalAnesthesiaType(surgery.anesthesiaType)) {
+                    setAnesthesiologistId(LOCAL_ANESTHESIA_OPTION);
+                } else {
+                    setAnesthesiologistId('');
+                }
                 setAyudante1(formRes.data?.ayudante_1 || '');
                 setAyudante2(formRes.data?.ayudante_2 || '');
             } catch (err) {
                 console.error('[StartSurgeryValidationModal] Error cargando equipo quirúrgico:', err);
                 if (!cancelled) {
                     setDoctorId(surgery.doctorId || '');
-                    setAnesthesiologistId(surgery.anesthesiologistId || '');
+                    if (surgery.anesthesiologistId) {
+                        setAnesthesiologistId(surgery.anesthesiologistId);
+                    } else if (isLocalAnesthesiaType(surgery.anesthesiaType)) {
+                        setAnesthesiologistId(LOCAL_ANESTHESIA_OPTION);
+                    } else {
+                        setAnesthesiologistId('');
+                    }
                 }
             } finally {
                 if (!cancelled) {
@@ -141,22 +199,8 @@ const StartSurgeryValidationModal: React.FC<StartSurgeryValidationModalProps> = 
     );
 
     // Anesthesiologists: merge doctors with specialty 'Anestesista' and users with role/specialty 'Anestesista'
-    const anesthetistMap = new Map<string, string>();
-    doctors
-        .filter(d => d.specialty === 'Anestesista' || d.id === anesthesiologistId)
-        .forEach(d => {
-            anesthetistMap.set(d.id, d.full_name);
-        });
-    users
-        .filter(u => (u.specialty === 'Anestesista' || u.role === 'Anestesista') && u.doctor_id)
-        .forEach(u => {
-            if (u.doctor_id && !anesthetistMap.has(u.doctor_id)) {
-                anesthetistMap.set(u.doctor_id, u.name);
-            }
-        });
-    const anesthetistOptions = Array.from(anesthetistMap.entries())
-        .map(([id, name]) => ({ id, name }))
-        .sort((a, b) => a.name.localeCompare(b.name));
+    const anesthetistOptions = buildAnesthetistOptions(doctors, users, anesthesiologistId);
+    const isLocalSelected = anesthesiologistId === LOCAL_ANESTHESIA_OPTION;
 
     const medicalAssistants = users.filter(
         u =>
@@ -174,19 +218,23 @@ const StartSurgeryValidationModal: React.FC<StartSurgeryValidationModalProps> = 
             return;
         }
         if (!anesthesiologistId) {
-            setValidationError('Debe seleccionar el médico anestesista.');
+            setValidationError('Debe seleccionar el médico anestesista o Anestesia Local.');
             return;
         }
 
         setValidationError(null);
         const doctorName = specialistOptions.find(d => d.id === doctorId)?.full_name || surgery.doctor || '';
-        const anesthetistName = anesthetistMap.get(anesthesiologistId) || surgery.anesthetist || '';
+        const isLocalAnesthesia = anesthesiologistId === LOCAL_ANESTHESIA_OPTION;
+        const anesthetistName = isLocalAnesthesia
+            ? 'Anestesia Local'
+            : (anesthetistOptions.find(a => a.id === anesthesiologistId)?.name || surgery.anesthetist || '');
 
         await onConfirm({
             doctorId,
             doctorName,
-            anesthesiologistId,
+            anesthesiologistId: isLocalAnesthesia ? null : anesthesiologistId,
             anesthetistName,
+            isLocalAnesthesia,
             ayudante1,
             ayudante2
         });
@@ -261,12 +309,19 @@ const StartSurgeryValidationModal: React.FC<StartSurgeryValidationModalProps> = 
                                     className="w-full rounded-xl bg-[#11151A] border border-indigo-500/30 px-3 py-2.5 text-sm font-bold text-white focus:border-indigo-400 focus:outline-none"
                                 >
                                     <option value="">Seleccionar anestesista...</option>
+                                    <option value={LOCAL_ANESTHESIA_OPTION}>Anestesia Local (Sin anestesista)</option>
                                     {anesthetistOptions.map(a => (
                                         <option key={a.id} value={a.id}>
                                             {a.name}
                                         </option>
                                     ))}
                                 </select>
+                                {isLocalSelected && (
+                                    <p className="mt-1.5 text-[11px] font-semibold text-amber-300 flex items-center gap-1.5">
+                                        <span className="material-symbols-outlined text-sm">info</span>
+                                        No requiere anestesista. GlobalApp registrará anestesia Local sin perfil de anestesista.
+                                    </p>
+                                )}
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

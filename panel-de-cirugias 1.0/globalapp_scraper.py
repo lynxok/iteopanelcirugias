@@ -579,9 +579,13 @@ def sync_professionals_in_modal(page, payload: dict):
     existing = get_existing_professionals_in_modal(page)
     log(f"Profesionales actuales en Globalapp: { {k: v['text'] for k, v in existing.items()} }")
 
+    is_local_anes = map_anesthesia(payload.get("anesthesiaType", "")) == "Local"
+    desired_anes_name = "" if is_local_anes else payload.get("anesthetistName", "")
+    desired_anes_lic = "" if is_local_anes else payload.get("anesthetistLicense", "")
+
     desired_roles = [
         ("Espe.", payload.get("doctorName", ""), payload.get("doctorLicense", "")),
-        ("Anes.", payload.get("anesthetistName", ""), payload.get("anesthetistLicense", "")),
+        ("Anes.", desired_anes_name, desired_anes_lic),
         ("Ayu. 1", payload.get("ayudante1Name", ""), payload.get("ayudante1License", "")),
         ("Ayu 2", payload.get("ayudante2Name", ""), payload.get("ayudante2License", "")),
     ]
@@ -2128,6 +2132,46 @@ def run_sync(payload: dict):
         diagnostics = _attach_diagnostics(page)
 
         try:
+            # KEEP-ALIVE (2026-12-04): renueva el JWT (TTL 3600s) navegando con la sesión vigente.
+            # Nunca intenta loguear ni toca /login: si la sesión ya venció, reporta authRequired y sale.
+            if action == "keepalive":
+                log("Keep-alive: verificando sesión en https://er.globalapp.ar/ ...")
+                page.goto("https://er.globalapp.ar/", timeout=30000)
+                alive = False
+                for _ in range(16):
+                    page.wait_for_timeout(500)
+                    if _is_globalapp_logged_in(page):
+                        alive = True
+                        break
+                    if "/login" in (page.url or ""):
+                        break
+                if alive:
+                    try:
+                        _human_pause(page, 400, 900)
+                        page.get_by_role("link", name="Quirofanos").click()
+                        page.wait_for_timeout(_jitter_ms(2500, 600))
+                    except Exception:
+                        pass
+                    ka_token, ka_tel = _save_globalapp_session(
+                        context, page, session_file, auth_meta={"outcome": "reused", "had_challenge": False}
+                    )
+                    ka_res = {"success": True, "action": "keepalive", "mode": "keepalive_ok", "sessionTelemetry": ka_tel}
+                    if ka_token:
+                        ka_res["sessionToken"] = ka_token
+                else:
+                    ka_res = {
+                        "success": False,
+                        "action": "keepalive",
+                        "authRequired": True,
+                        "error": "Keep-alive: la sesión de GlobalApp ya venció; se requiere login humano.",
+                    }
+                ka_res["duration_ms"] = int((time.monotonic() - started_at) * 1000)
+                _finalize_run_log(ka_res, ka_res["duration_ms"], diagnostics)
+                print("===GLOBALAPP_RESULT_START===", flush=True)
+                print(json.dumps(ka_res, ensure_ascii=False), flush=True)
+                print("===GLOBALAPP_RESULT_END===", flush=True)
+                return
+
             auth_meta = _login_globalapp(page, context, user_email, user_password, diagnostics, action=action)
             session_token, session_telemetry = _save_globalapp_session(context, page, session_file, auth_meta=auth_meta)
 

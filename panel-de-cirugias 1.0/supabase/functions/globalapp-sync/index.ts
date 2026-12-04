@@ -345,7 +345,7 @@ async function loginGlobalapp(forceRefresh = false, failedCookie?: string): Prom
   throw new Error("No se recibió cookie token de Globalapp.");
 }
 
-async function findPatient(cookie: string, dni: string, name: string): Promise<{ patient: any | null; authFailed: boolean }> {
+async function findPatient(cookie: string, dni: string, name: string): Promise<{ patient: any | null; authFailed: boolean; httpError?: string }> {
   const cleanDni = (dni || "").replace(/\D/g, "").trim();
 
   // 1. Search by DNI first (strict priority)
@@ -358,8 +358,15 @@ async function findPatient(cookie: string, dni: string, name: string): Promise<{
     if (resp.status === 401 || resp.status === 403) {
       return { patient: null, authFailed: true };
     }
-    if (resp.ok) {
-      const data = await resp.json();
+    if (!resp.ok) {
+      const errText = (await resp.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 120);
+      return { patient: null, authFailed: false, httpError: `HTTP ${resp.status} en búsqueda de paciente: ${errText}` };
+    }
+    {
+      const data = await resp.json().catch(() => null);
+      if (!data) {
+        return { patient: null, authFailed: false, httpError: "Respuesta no-JSON de GlobalApp en búsqueda de paciente (posible bloqueo Cloudflare/timeout)" };
+      }
       const rows = data?.pacientes?.rows || [];
       const exact = rows.find((r: any) => String(r.numerodocumento).replace(/\D/g, "") === cleanDni);
       if (exact) return { patient: exact, authFailed: false };
@@ -378,8 +385,15 @@ async function findPatient(cookie: string, dni: string, name: string): Promise<{
     if (resp.status === 401 || resp.status === 403) {
       return { patient: null, authFailed: true };
     }
-    if (resp.ok) {
-      const data = await resp.json();
+    if (!resp.ok) {
+      const errText = (await resp.text().catch(() => "")).replace(/\s+/g, " ").slice(0, 120);
+      return { patient: null, authFailed: false, httpError: `HTTP ${resp.status} en búsqueda de paciente: ${errText}` };
+    }
+    {
+      const data = await resp.json().catch(() => null);
+      if (!data) {
+        return { patient: null, authFailed: false, httpError: "Respuesta no-JSON de GlobalApp en búsqueda de paciente (posible bloqueo Cloudflare/timeout)" };
+      }
       const rows = data?.pacientes?.rows || [];
       if (rows.length > 0) return { patient: rows[0], authFailed: false };
     }
@@ -576,7 +590,7 @@ Deno.serve(async (req: Request) => {
     let cookie = loginRes.cookie;
 
     // 2. Find patient by DNI (or name fallback); refresh ONLY on 401/403 expired session
-    let { patient, authFailed } = await findPatient(cookie, payload.patientDni, payload.patientName);
+    let { patient, authFailed, httpError } = await findPatient(cookie, payload.patientDni, payload.patientName);
     if (authFailed) {
       const elapsedSec = loginRes.obtainedAtMs ? Math.max(0, Math.round((Date.now() - loginRes.obtainedAtMs) / 1000)) : null;
       await logSessionEvent({
@@ -587,9 +601,18 @@ Deno.serve(async (req: Request) => {
       });
       const refreshRes = await loginGlobalapp(true, cookie);
       cookie = refreshRes.cookie;
-      ({ patient } = await findPatient(cookie, payload.patientDni, payload.patientName));
+      ({ patient, httpError } = await findPatient(cookie, payload.patientDni, payload.patientName));
     } else if (!loginRes.isNewLogin) {
       await logSessionEvent({ eventType: "session_reused", cookie });
+    }
+
+    if (httpError) {
+      // No es "paciente inexistente": es error de red/HTTP (429, 5xx, HTML). Se devuelve con texto
+      // que matchea isRateOrAuthLimit en el cliente para derivar a PC Quirófano.
+      return new Response(
+        JSON.stringify({ success: false, error: `GlobalApp no disponible (${httpError})`, retryable: true }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
     }
 
     if (!patient || !patient.id) {
@@ -634,8 +657,11 @@ Deno.serve(async (req: Request) => {
       },
     ];
 
+    const anestesia = mapAnesthesia(payload.anesthesiaType);
+    const isLocalAnesthesia = anestesia === "Local";
+
     const roleQueue = [
-      { rol: "Anes.", name: payload.anesthetistName, license: payload.anesthetistLicense },
+      { rol: "Anes.", name: isLocalAnesthesia ? "" : payload.anesthetistName, license: isLocalAnesthesia ? "" : payload.anesthetistLicense },
       { rol: "Ayu. 1", name: payload.ayudante1Name, license: payload.ayudante1License },
       { rol: "Ayu 2", name: payload.ayudante2Name, license: payload.ayudante2License },
     ];
@@ -659,7 +685,6 @@ Deno.serve(async (req: Request) => {
     const inicioIso = toArgentinaUtcIso(payload.surgeryDate, payload.startTime);
     const finIso = toArgentinaUtcIso(payload.surgeryDate, payload.endTime);
     const tipo = payload.isAmbulatory ? "Amb" : "Int";
-    const anestesia = mapAnesthesia(payload.anesthesiaType);
     const auxiliares = hasAnatomiaPatologica(payload.anatomiaPatologica) ? ["Anat. Patol\u00f3gica"] : [];
     const idpatologia = await resolvePatologiaId(cookie, payload.specialty);
     const idquirofano = 10; // QUIROFANO
@@ -672,8 +697,12 @@ Deno.serve(async (req: Request) => {
     if (existing && existing.id) {
       let finalProfesionales = profesionales;
       if (payload.action === "start" && Array.isArray(existing.profesionales) && existing.profesionales.length > 0) {
-        const existingNonEspe = existing.profesionales.filter((p: any) => p.rol !== "Espe.");
-        finalProfesionales = [...profesionales, ...existingNonEspe];
+        const resolvedRoles = new Set(profesionales.map((p) => p.rol));
+        const skipExistingAnes = isLocalAnesthesia || (!payload.anesthetistName && !payload.anesthetistLicense);
+        const existingRemaining = existing.profesionales.filter(
+          (p: any) => !resolvedRoles.has(p.rol) && !(skipExistingAnes && p.rol === "Anes.")
+        );
+        finalProfesionales = [...profesionales, ...existingRemaining];
       }
 
       const updateBody = {

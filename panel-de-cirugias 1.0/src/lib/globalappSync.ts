@@ -709,9 +709,14 @@ export async function buildGlobalappPayload(
         const doctorLicense = sx.doctor?.license_number || findLicenseByName(doctorName);
         const specialty = sx.doctor?.globalapp_patologia || sx.doctor?.specialty || 'TRAUMATOLOGIA';
 
-        let anesthetistName = sx.anesthesiologist?.full_name || sx.anesthesiologist?.name || sx.anesthesiologist_name || '';
-        let anesthetistLicense = sx.anesthesiologist?.license_number || '';
-        if (!anesthetistName && sx.anesthesiologist_id && usersList) {
+        const isLocalAnesthesia = Boolean(
+            sx.anesthesia_type && String(sx.anesthesia_type).trim().toLowerCase().includes('local')
+        );
+        let anesthetistName = isLocalAnesthesia
+            ? ''
+            : (sx.anesthesiologist?.full_name || sx.anesthesiologist?.name || sx.anesthesiologist_name || '');
+        let anesthetistLicense = isLocalAnesthesia ? '' : (sx.anesthesiologist?.license_number || '');
+        if (!isLocalAnesthesia && !anesthetistName && sx.anesthesiologist_id && usersList) {
             const uAnes = usersList.find((u: any) => u.doctor_id === sx.anesthesiologist_id);
             if (uAnes) {
                 anesthetistName = uAnes.name;
@@ -909,6 +914,8 @@ async function enqueueAndNotifyBridge({
     return { success: true, queued: true, mode: 'queued_for_bridge' };
 }
 
+const GLOBALAPP_CLOUD_DIRECT = false;
+
 export async function triggerGlobalappSync(
     surgeryId: string,
     action: 'start' | 'finish' | 'sync' | 'arco_en_c_only' | 'arco_en_c_revert',
@@ -1055,8 +1062,10 @@ export async function triggerGlobalappSync(
     }
 
     // B. Sincronización completa (start, finish, sync al guardar ficha)
-    // 1. Primary Path (Web, Tablet & Desktop): Direct Cloud Sync via Supabase Edge Function `globalapp-sync`
-    try {
+    // 1. Cloud directo DESACTIVADO por defecto (2026-12-04): las IPs de Supabase (sa-east-1) reciben 429 de
+    //    Cloudflare. Todo el tráfico a GlobalApp sale desde la PC Quirófano (IP fija de la clínica).
+    //    Para reactivar el camino Cloud, poner GLOBALAPP_CLOUD_DIRECT = true.
+    if (GLOBALAPP_CLOUD_DIRECT) try {
         console.log('[GlobalappSync] Sincronizando directo en la nube vía Edge Function globalapp-sync...', payload);
         const { data: cloudRes, error: fnError } = await supabase.functions.invoke('globalapp-sync', {
             body: payload
@@ -1158,7 +1167,7 @@ export async function triggerGlobalappSync(
 
         if (cloudRes && !cloudRes.success) {
             const errStr = String(cloudRes.error || '');
-            const isRateOrAuthLimit = /429|too many requests|error login globalapp|no se recibió cookie token|captcha|turnstile|verific|401|403|fetch failed|timeout|502|503|504/i.test(errStr);
+            const isRateOrAuthLimit = /429|too many requests|globalapp no disponible|error login globalapp|no se recibió cookie token|captcha|turnstile|verific|401|403|fetch failed|timeout|502|503|504/i.test(errStr);
             if (!isRateOrAuthLimit) {
                 console.warn('[GlobalappSync] Respuesta con alerta de globalapp-sync:', cloudRes.error);
                 await logGlobalappAudit({

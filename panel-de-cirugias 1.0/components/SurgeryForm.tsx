@@ -14,6 +14,11 @@ import {
     isLocalGlobalappBridgeEnabled,
     triggerGlobalappSync
 } from '../src/lib/globalappSync';
+import {
+    buildAnesthetistOptions,
+    isLocalAnesthesiaType,
+    LOCAL_ANESTHESIA_OPTION
+} from './StartSurgeryValidationModal';
 
 
 interface SurgeryFormProps {
@@ -98,7 +103,9 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
     const [hfa, setHfa] = useState('');
     const [hcc, setHcc] = useState(formatTimeHHmm(surgery.actualStartTime || ''));
     const [hfc, setHfc] = useState(formatTimeHHmm(surgery.actualEndTime || ''));
-    const [anesthesiologistId, setAnesthesiologistId] = useState(surgery.anesthesiologistId || '');
+    const [anesthesiologistId, setAnesthesiologistId] = useState(
+        surgery.anesthesiologistId || (isLocalAnesthesiaType(surgery.anesthesiaType) ? LOCAL_ANESTHESIA_OPTION : '')
+    );
     const [anatomiaPatologica, setAnatomiaPatologica] = useState('');
     const [cultivo, setCultivo] = useState('');
     const [arcoEnC, setArcoEnC] = useState(false);
@@ -398,22 +405,34 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
     const unitOptions = ['unidad', 'amp', 'frasco', 'ml', 'mg', 'g', 'caja'];
 
     const [users, setUsers] = useState<any[]>([]);
+    const [anesthetistDoctors, setAnesthetistDoctors] = useState<Array<{ id: string; full_name: string; specialty?: string | null }>>([]);
 
     useEffect(() => {
         const fetchUsers = async () => {
-            const { data } = await supabase
-                .from('users')
-                .select('id, name, role, doctor_id, doctors(specialty)')
-                .eq('active', true)
-                .order('name');
+            const [usersRes, doctorsRes] = await Promise.all([
+                supabase
+                    .from('users')
+                    .select('id, name, role, doctor_id, doctors(specialty)')
+                    .eq('active', true)
+                    .order('name'),
+                supabase
+                    .from('doctors')
+                    .select('id, full_name, specialty')
+                    .eq('active', true)
+                    .eq('specialty', 'Anestesista')
+                    .order('full_name')
+            ]);
 
-            if (data) {
+            if (usersRes.data) {
                 // Flatten instructions: some users might not have a doctor_id
-                const flattened = data.map((u: any) => ({
+                const flattened = usersRes.data.map((u: any) => ({
                     ...u,
                     specialty: u.doctors?.specialty || null
                 }));
                 setUsers(flattened);
+            }
+            if (doctorsRes.data) {
+                setAnesthetistDoctors(doctorsRes.data);
             }
         };
 
@@ -523,9 +542,13 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                 setPatientMetadata(sx.patient);
                 if (sx.anesthesiologist_id) {
                     setAnesthesiologistId(sx.anesthesiologist_id);
+                } else if (isLocalAnesthesiaType(sx.anesthesia_type)) {
+                    setAnesthesiologistId(LOCAL_ANESTHESIA_OPTION);
                 } else if (surgery.anesthesiologistId) {
                     // Fallback to prop if DB is null but prop has it (unlikely but safe)
                     setAnesthesiologistId(surgery.anesthesiologistId);
+                } else {
+                    setAnesthesiologistId('');
                 }
             }
 
@@ -695,6 +718,25 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
         }
     };
 
+    const isLocalAnesthesia = anesthesiologistId === LOCAL_ANESTHESIA_OPTION;
+    const anesthetistOptions = buildAnesthetistOptions(
+        surgeryMetadata?.anesthesiologist
+            ? [...anesthetistDoctors, surgeryMetadata.anesthesiologist]
+            : anesthetistDoctors,
+        users,
+        anesthesiologistId
+    );
+    const resolvedAnesthetistName = isLocalAnesthesia
+        ? 'Anestesia Local (Sin anestesista)'
+        : (
+            anesthetistOptions.find(a => a.id === anesthesiologistId)?.name ||
+            (anesthesiologistId && surgeryMetadata?.anesthesiologist_id === anesthesiologistId
+                ? (surgeryMetadata?.anesthesiologist?.full_name || surgeryMetadata?.anesthesiologist?.name)
+                : '') ||
+            (anesthesiologistId && anesthesiologistId === surgery.anesthesiologistId ? surgery.anesthetist : '') ||
+            ''
+        );
+
     const handleSave = async (autoClose: boolean = true) => {
         try {
             // Validation logic for times
@@ -842,8 +884,22 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                 }
             }
 
-            if (anesthesiologistId !== surgery.anesthesiologistId) {
-                surgeryUpdates.anesthesiologist_id = anesthesiologistId || null;
+            const prevAnesthesiologistId = surgeryMetadata
+                ? (surgeryMetadata.anesthesiologist_id || '')
+                : (surgery.anesthesiologistId || '');
+            const prevAnesthesiaType = surgeryMetadata?.anesthesia_type ?? surgery.anesthesiaType ?? null;
+            const prevWasLocal = !prevAnesthesiologistId && isLocalAnesthesiaType(prevAnesthesiaType);
+
+            const nextAnesthesiologistId = isLocalAnesthesia ? null : (anesthesiologistId || null);
+            const anesthetistChanged = isLocalAnesthesia !== prevWasLocal || (nextAnesthesiologistId || '') !== prevAnesthesiologistId;
+
+            if (anesthetistChanged) {
+                surgeryUpdates.anesthesiologist_id = nextAnesthesiologistId;
+                if (isLocalAnesthesia) {
+                    surgeryUpdates.anesthesia_type = 'Local';
+                } else if (isLocalAnesthesiaType(prevAnesthesiaType)) {
+                    surgeryUpdates.anesthesia_type = nextAnesthesiologistId ? 'General' : null;
+                }
             }
 
             if (Object.keys(surgeryUpdates).length > 0) {
@@ -852,6 +908,16 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                     .update(surgeryUpdates)
                     .eq('id', surgery.id);
                 if (sxError) throw sxError;
+
+                setSurgeryMetadata((prev: any) =>
+                    prev
+                        ? {
+                            ...prev,
+                            ...surgeryUpdates,
+                            anesthesiologist: surgeryUpdates.anesthesiologist_id === null ? null : prev.anesthesiologist
+                        }
+                        : prev
+                );
 
                 const currentDbStatus = surgeryMetadata?.status || (surgery as any).status;
                 if (surgeryUpdates.status === 'completed' && currentDbStatus !== 'completed') {
@@ -866,15 +932,23 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                     });
                 }
 
-                if (anesthesiologistId !== surgery.anesthesiologistId) {
+                if (anesthetistChanged) {
+                    const oldLabel = prevWasLocal
+                        ? 'Anestesia Local (Sin anestesista)'
+                        : (surgeryMetadata?.anesthesiologist?.full_name || surgery.anesthetist || null);
+                    const newLabel = isLocalAnesthesia
+                        ? 'Anestesia Local (Sin anestesista)'
+                        : (resolvedAnesthetistName || null);
                     await supabase.from('audit_logs').insert({
                         user_name: user?.name,
                         user_role: user?.role,
                         action: 'UPDATE',
                         resource: 'surgeries',
                         resource_id: surgery.id,
-                        description: `Anestesista modificado desde la ficha técnica.`,
-                        meta: { old: surgery.anesthetist, new: users.find(u => u.doctor_id === anesthesiologistId)?.name }
+                        description: isLocalAnesthesia
+                            ? 'Anestesia establecida como Local (Sin anestesista) desde la ficha técnica.'
+                            : 'Anestesista modificado desde la ficha técnica.',
+                        meta: { old: oldLabel, new: newLabel }
                     });
                 }
             }
@@ -1146,7 +1220,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                                             <span className="font-semibold">Cirujano:</span><span className="uppercase">{surgery.doctor}</span>
                                         </div>
                                         <div className="flex justify-between border-b border-dotted border-gray-400 pb-0.5">
-                                            <span className="font-semibold">Anestesiólogo:</span><span className="uppercase">{users.find(u => u.doctor_id === anesthesiologistId)?.name || surgery.anesthetist || '---'}</span>
+                                            <span className="font-semibold">Anestesiólogo:</span><span className="uppercase">{isLocalAnesthesia ? 'ANESTESIA LOCAL' : (resolvedAnesthetistName || '---')}</span>
                                         </div>
                                         <div className="flex justify-between border-b border-dotted border-gray-400 pb-0.5">
                                             <span className="font-semibold">1° Ayudante:</span><span className="uppercase">{ayudante1 || '---'}</span>
@@ -1253,7 +1327,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                                     )}
                                     <div className="w-full border-t border-black"></div>
                                     <p className="text-[10px] font-bold uppercase tracking-widest">
-                                        Médico Anestesiólogo: {anesthesiologistId ? users.find(u => u.doctor_id === anesthesiologistId)?.name : '..........................'}
+                                        Médico Anestesiólogo: {isLocalAnesthesia ? 'ANESTESIA LOCAL (NO REQUIERE)' : (resolvedAnesthetistName || '..........................')}
                                     </p>
                                 </div>
                             </div>
@@ -1427,10 +1501,16 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                                         className="w-full bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-2 text-sm font-bold text-slate-900 disabled:opacity-75 focus:ring-2 focus:ring-indigo-500 outline-none"
                                     >
                                         <option value="">Seleccionar...</option>
-                                        {users.filter(u => u.specialty === 'Anestesista' || u.role === 'Anestesista').map(u => (
-                                            <option key={u.id} value={u.doctor_id}>{u.name}</option>
+                                        <option value={LOCAL_ANESTHESIA_OPTION}>Anestesia Local (Sin anestesista)</option>
+                                        {anesthetistOptions.map(a => (
+                                            <option key={a.id} value={a.id}>{a.name}</option>
                                         ))}
                                     </select>
+                                    {isLocalAnesthesia && (
+                                        <p className="text-[10px] font-semibold text-amber-700 leading-tight">
+                                            Sin anestesista. GlobalApp registra anestesia Local.
+                                        </p>
+                                    )}
                                 </div>
                                 <div className="space-y-1">
                                     <label className="block text-[10px] font-bold text-slate-500 uppercase">Instrumentadora</label>
@@ -1903,11 +1983,13 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                                                     </div>
                                                     <div className="text-center">
                                                         <p className="text-sm font-bold text-slate-700">Firma Anestesista</p>
-                                                        <p className="text-[10px] text-slate-500">Haz clic abajo para aplicar firma.</p>
+                                                        <p className="text-[10px] text-slate-500">
+                                                            {isLocalAnesthesia ? 'No requiere firma con Anestesia Local.' : 'Haz clic abajo para aplicar firma.'}
+                                                        </p>
                                                     </div>
                                                     <button 
                                                         onClick={() => { setSignatureTarget('anesthesiologist'); setShowPinModal(true); }}
-                                                        disabled={isReadOnly}
+                                                        disabled={isReadOnly || isLocalAnesthesia}
                                                         className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold py-2.5 px-6 rounded-xl transition-all shadow-md shadow-indigo-200 uppercase text-[10px] tracking-widest"
                                                     >
                                                         <span className="material-symbols-outlined text-lg">draw</span>
@@ -1920,7 +2002,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                                             <div className="flex justify-between border-b border-indigo-100 pb-1">
                                                 <span className="text-[10px] text-indigo-500 uppercase font-bold">Anestesista:</span>
                                                 <span className="text-[10px] text-indigo-900 font-black uppercase">
-                                                    {users.find(u => u.doctor_id === anesthesiologistId)?.name || 'NO ASIGNADO'}
+                                                    {resolvedAnesthetistName || 'NO ASIGNADO'}
                                                 </span>
                                             </div>
                                         </div>
@@ -1971,7 +2053,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                                         items,
                                         signature: signature || undefined,
                                         surgeonSignature: surgeonSignature || undefined,
-                                        anesthesiologistName: users.find(u => u.doctor_id === anesthesiologistId)?.name || surgery.anesthetist,
+                                        anesthesiologistName: resolvedAnesthetistName || undefined,
                                         surgeonName: surgeryMetadata?.doctor?.full_name || surgery.doctor
                                     }}
                                 />

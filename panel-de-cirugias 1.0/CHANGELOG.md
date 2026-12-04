@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## v3.13.74 (2026-12-04)
+- **GlobalApp: todo el tráfico sale por la PC Quirófano (`src/lib/globalappSync.ts`)**:
+    * Nuevo flag `GLOBALAPP_CLOUD_DIRECT = false`: Web/Tablet ya no invocan la Edge `globalapp-sync` (IPs de Supabase `sa-east-1` reciben 429 de Cloudflare); encolan en `globalapp_sync_queue` (`pending_v2`) y la PC Quirófano ejecuta desde la IP fija de la clínica.
+- **Keep-alive de sesión GlobalApp (`globalapp_scraper.py`, `components/GlobalappBackgroundController.tsx`)**:
+    * Nueva acción `keepalive`: cada 40 min, si el puente está libre y la sesión vigente, navega con la sesión actual para que GlobalApp renueve el JWT (TTL 3600s) y lo comparte en `cloud_session`. Nunca toca `/login`; si ya venció marca `auth_required`.
+- **Edge `globalapp-sync` v10**: `findPatient()` ya no devuelve falso "Paciente no encontrado" ante 429/5xx/HTML; responde `GlobalApp no disponible (HTTP …)` con `retryable: true`, que el cliente deriva a PC Quirófano.
+
 ## v3.13.40 (2026-11-11)
 - **Corrección de Modalidad Quirúrgica en Sincronizador GlobalApp (`src/lib/globalappSync.ts`, `globalapp_scraper.py`)**:
     * **Desacople de Cirugía de Guardia de Modalidad Ambulatoria**:

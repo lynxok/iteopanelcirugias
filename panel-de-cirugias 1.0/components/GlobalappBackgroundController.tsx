@@ -289,6 +289,23 @@ export const GlobalappBackgroundController: React.FC = () => {
         const heartbeatTimer = setInterval(upsertHeartbeat, 60_000);
         const queueTimer = setInterval(processQueue, 30_000);
 
+        // KEEP-ALIVE (2026-12-04): el JWT de GlobalApp dura 3600s. Cada 40 min, si la PC está libre y
+        // la sesión no está bloqueada, se navega con la sesión vigente para que GlobalApp la renueve.
+        // Nunca intenta login: si ya venció, marca auth_required y espera el ingreso humano.
+        const runKeepAlive = async () => {
+            if (isRunningRef.current || authBlockedRef.current || !bridgeEnabledRef.current) return;
+            isRunningRef.current = true;
+            try {
+                const res = await runLocalGlobalappScraper((window as any).electronAPI, { action: 'keepalive', showBrowser: false });
+                console.log('[GlobalappBridge] Keep-alive:', res?.success ? 'sesión renovada' : (res?.error || 'falló'));
+            } catch (err) {
+                console.warn('[GlobalappBridge] Error en keep-alive:', err);
+            } finally {
+                isRunningRef.current = false;
+            }
+        };
+        const keepAliveTimer = setInterval(runKeepAlive, 40 * 60_000);
+
         const handleBroadcastSync = async (msg: any) => {
             const { requestId, queueId, syncPayload } = msg.payload || {};
             if (!syncPayload || !syncPayload.surgeryId) return;
@@ -350,6 +367,7 @@ export const GlobalappBackgroundController: React.FC = () => {
         return () => {
             clearInterval(heartbeatTimer);
             clearInterval(queueTimer);
+            clearInterval(keepAliveTimer);
             window.removeEventListener(GLOBALAPP_AUTH_STATE_EVENT, handleAuthStateEvent);
             supabase.removeChannel(channel);
         };

@@ -6,7 +6,7 @@ import { OperatingRoom, SurgeryStatus } from '../types';
 import { useAuth } from '../src/lib/AuthContext';
 import { triggerGlobalappSync } from '../src/lib/globalappSync';
 import { useSurgeryForm } from '../src/lib/SurgeryFormContext';
-import StartSurgeryValidationModal, { ValidatedTeamData } from '../components/StartSurgeryValidationModal';
+import StartSurgeryValidationModal, { isLocalAnesthesiaType, ValidatedTeamData } from '../components/StartSurgeryValidationModal';
 
 // In-memory cache for instant monitor opening
 let monitorCache: {
@@ -22,6 +22,7 @@ export interface MonitorCase {
     doctorId?: string;
     anesthetist?: string;
     anesthesiologistId?: string;
+    anesthesiaType?: string | null;
     status: 'previous' | 'current' | 'next';
     startTime?: string; // HH:mm
     endTime?: string; // HH:mm
@@ -216,7 +217,9 @@ const Monitor: React.FC = () => {
                     ...s,
                     patient_name: getFullName(s.patients),
                     doctor_name: getFullName(s.doctors),
-                    anesthesiologist_name: getFullName(s.anesthesiologists),
+                    anesthesiologist_name: s.anesthesiologists
+                        ? getFullName(s.anesthesiologists)
+                        : (isLocalAnesthesiaType(s.anesthesia_type) ? 'Anestesia Local' : 'N/A'),
                     extracted_anesthesiologist_id: (Array.isArray(s.anesthesiologists) ? s.anesthesiologists[0]?.id : s.anesthesiologists?.id) || s.anesthesiologist_id,
                     suspension_requested: s.suspension_requested || false,
                     reschedule_requested: s.reschedule_requested || false
@@ -281,6 +284,7 @@ const Monitor: React.FC = () => {
                         patientAvailableFrom: s.patient_available_from,
                         anesthesiologistId: s.extracted_anesthesiologist_id,
                         anesthetist: s.anesthesiologist_name,
+                        anesthesiaType: s.anesthesia_type || null,
                         diagnosis: s.diagnosis,
                         side: s.side,
                         surgerySide: s.surgery_side,
@@ -398,8 +402,14 @@ const Monitor: React.FC = () => {
                 status: 'in_progress',
                 actual_start_time: timeStr,
                 doctor_id: validated.doctorId,
-                anesthesiologist_id: validated.anesthesiologistId
+                anesthesiologist_id: validated.isLocalAnesthesia ? null : validated.anesthesiologistId
             };
+
+            if (validated.isLocalAnesthesia) {
+                updatePayload.anesthesia_type = 'Local';
+            } else if (isLocalAnesthesiaType(pendingStart.surgery.anesthesiaType)) {
+                updatePayload.anesthesia_type = 'General';
+            }
 
             if (doctorChanged) {
                 updatePayload.referring_doctor_id = previousDoctorId;
@@ -425,10 +435,13 @@ const Monitor: React.FC = () => {
 
             // 3. Log Audit
             const assistantsSummary = [validated.ayudante1, validated.ayudante2].filter(Boolean).join(', ') || 'Sin ayudantes';
+            const anesthetistAuditLabel = validated.isLocalAnesthesia
+                ? 'Anestesia Local (Sin anestesista)'
+                : validated.anesthetistName;
             await logAction(
                 'UPDATE',
                 surgeryId,
-                `Cirugía iniciada manualmente en Monitor a las ${timeStr} | Espe: ${validated.doctorName} | Anes: ${validated.anesthetistName} | Ayudantes: ${assistantsSummary}`
+                `Cirugía iniciada manualmente en Monitor a las ${timeStr} | Espe: ${validated.doctorName} | Anes: ${anesthetistAuditLabel} | Ayudantes: ${assistantsSummary}`
             );
 
             // 4. Trigger Globalapp Stage 1 Sync AFTER DB has validated team data
