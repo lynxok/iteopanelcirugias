@@ -24,7 +24,10 @@ import time
 import random
 import difflib
 import unicodedata
-from datetime import datetime
+import hashlib
+import base64
+import socket
+from datetime import datetime, timezone
 from playwright.sync_api import sync_playwright
 
 _RUN_LOG_PATH = None
@@ -1124,24 +1127,419 @@ def _capture_error_artifacts(
     }
 
 
-def _login_globalapp(page, user_email: str, user_password: str, diagnostics: dict):
-    """Logs into GlobalApp and verifies the main navigation shell loaded instead of relying on a blind sleep."""
-    log("Abriendo https://er.globalapp.ar/login ...")
-    page.goto("https://er.globalapp.ar/login", timeout=30000)
+class GlobalappAuthRequiredError(RuntimeError):
+    """Raised when GlobalApp login requires human verification or manual sign-in."""
 
-    # Check if persistent profile already has an active session
-    for _ in range(6):
-        page.wait_for_timeout(500)
+
+def _get_session_file_path(profile_base_dir: str) -> str:
+    return os.path.join(profile_base_dir, "globalapp_session.json")
+
+
+def _session_fingerprint(token_cookie: str) -> str:
+    clean = str(token_cookie or "").strip()
+    if clean.startswith("token="):
+        clean = clean[len("token="):]
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+
+
+def _decode_jwt_meta(token_cookie: str) -> dict:
+    """Safely extracts iat/exp timestamps and TTL seconds from a JWT token string (if JWT)."""
+    clean = str(token_cookie or "").strip()
+    if clean.startswith("token="):
+        clean = clean[len("token="):]
+    parts = clean.split(".")
+    if len(parts) < 2:
+        return {}
+    try:
+        b64 = parts[1].replace("-", "+").replace("_", "/")
+        b64 += "=" * ((4 - len(b64) % 4) % 4)
+        payload = json.loads(base64.b64decode(b64).decode("utf-8"))
+        out = {}
+        iat = payload.get("iat")
+        exp = payload.get("exp")
+        if isinstance(iat, (int, float)) and iat > 0:
+            out["tokenIat"] = datetime.fromtimestamp(iat, tz=timezone.utc).isoformat()
+        if isinstance(exp, (int, float)) and exp > 0:
+            out["tokenExp"] = datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
+        if isinstance(iat, (int, float)) and isinstance(exp, (int, float)) and exp > iat:
+            out["tokenTtlSeconds"] = int(exp - iat)
+        return out
+    except Exception:
+        return {}
+
+
+def _read_saved_session_meta(session_file: str) -> dict:
+    if not os.path.exists(session_file):
+        return {}
+    try:
+        with open(session_file, "r", encoding="utf-8") as sf:
+            data = json.load(sf) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_token_cookie(context, page=None) -> str:
+    """Extracts the GlobalApp 'token=...' cookie from browser context or localStorage fallback."""
+    try:
+        cookies = context.cookies(["https://er.globalapp.ar", "https://api.er.globalapp.ar"])
+        for c in cookies:
+            if c.get("name") == "token" and c.get("value"):
+                return f"token={c['value']}"
+    except Exception:
+        pass
+    if page is not None:
         try:
-            has_nav = (
-                page.get_by_role("link", name="Internaciones").count() > 0
-                or page.get_by_role("link", name="Quirofanos").count() > 0
+            ls_tok = page.evaluate(
+                "() => window.localStorage.getItem('token') || window.localStorage.getItem('auth_token') || ''"
             )
-            if has_nav and "/login" not in page.url:
-                log("Sesión persistente activa en GlobalApp, omitiendo login.")
-                return
+            if ls_tok and isinstance(ls_tok, str) and ls_tok.strip():
+                clean_tok = ls_tok.strip()
+                return clean_tok if clean_tok.startswith("token=") else f"token={clean_tok}"
         except Exception:
             pass
+    return ""
+
+
+def _save_globalapp_session(context, page, session_file: str, auth_meta: dict = None) -> tuple:
+    """Saves Playwright storage_state + lifecycle timestamps and returns ('token=...', telemetry_dict)."""
+    token_cookie = _extract_token_cookie(context, page)
+    now_ts = time.time()
+    prev = _read_saved_session_meta(session_file)
+    prev_sid = str(prev.get("session_id") or "")
+    prev_login_at = prev.get("login_at")
+    prev_last_alive = prev.get("last_alive_at")
+
+    sid = _session_fingerprint(token_cookie)
+    outcome = (auth_meta or {}).get("outcome") or "reused"
+    had_challenge = bool((auth_meta or {}).get("had_challenge", False))
+    is_new_login = outcome in ("login_auto", "login_manual") or (sid and prev_sid and sid != prev_sid) or not prev_login_at
+
+    if is_new_login:
+        login_at = now_ts
+        last_alive_at = now_ts
+        reused_count = 0
+    else:
+        login_at = float(prev_login_at)
+        last_alive_at = now_ts
+        reused_count = int(prev.get("reused_count") or 0) + (1 if outcome == "reused" else 0)
+
+    previous_duration_sec = None
+    previous_elapsed_sec = None
+    if is_new_login and prev_sid and prev_login_at:
+        try:
+            previous_duration_sec = int(max(0, float(prev_last_alive or prev_login_at) - float(prev_login_at)))
+            previous_elapsed_sec = int(max(0, now_ts - float(prev_login_at)))
+        except Exception:
+            pass
+
+    try:
+        state = context.storage_state()
+        if isinstance(state, dict):
+            state["saved_at"] = now_ts
+            state["session_id"] = sid or prev_sid
+            state["login_at"] = login_at
+            state["last_alive_at"] = last_alive_at
+            state["reused_count"] = reused_count
+            if token_cookie:
+                state["token_cookie"] = token_cookie
+            with open(session_file, "w", encoding="utf-8") as sf:
+                json.dump(state, sf, ensure_ascii=False)
+    except Exception as e:
+        log(f"Aviso: no se pudo guardar globalapp_session.json: {e}")
+
+    telemetry = {
+        "sessionId": sid or prev_sid,
+        "outcome": outcome,
+        "hadChallenge": had_challenge,
+        "hostName": socket.gethostname(),
+        "reusedCount": reused_count,
+        "currentSessionAgeSeconds": int(max(0, now_ts - login_at)),
+        "detail": (auth_meta or {}).get("detail"),
+        **_decode_jwt_meta(token_cookie),
+    }
+    if prev_sid and is_new_login and prev_sid != (sid or prev_sid):
+        telemetry["previousSessionId"] = prev_sid
+        telemetry["previousSessionDurationSeconds"] = previous_duration_sec
+        telemetry["previousSessionElapsedSeconds"] = previous_elapsed_sec
+
+    return token_cookie, telemetry
+
+
+def _restore_globalapp_session(context, session_file: str, cloud_cookie: str = ""):
+    """Restores saved session cookies (which Chromium wipes on exit) before checking GlobalApp session."""
+    try:
+        existing = context.cookies(["https://er.globalapp.ar", "https://api.er.globalapp.ar"])
+    except Exception:
+        existing = []
+    has_token = any(c.get("name") == "token" and c.get("value") for c in existing)
+
+    if os.path.exists(session_file):
+        try:
+            with open(session_file, "r", encoding="utf-8") as sf:
+                state = json.load(sf)
+            raw_cookies = state.get("cookies") or []
+            to_add = []
+            existing_keys = {(c.get("name"), c.get("domain"), c.get("path")) for c in existing}
+            for c in raw_cookies:
+                domain = str(c.get("domain") or "")
+                name = str(c.get("name") or "")
+                val = str(c.get("value") or "")
+                if not name or not val or "globalapp.ar" not in domain:
+                    continue
+                key = (name, domain, c.get("path") or "/")
+                if key in existing_keys:
+                    continue
+                cookie_obj = {
+                    "name": name,
+                    "value": val,
+                    "domain": domain,
+                    "path": c.get("path") or "/",
+                    "httpOnly": bool(c.get("httpOnly", False)),
+                    "secure": bool(c.get("secure", True)),
+                }
+                same_site = c.get("sameSite")
+                if same_site in ("Strict", "Lax", "None"):
+                    cookie_obj["sameSite"] = same_site
+                exp = c.get("expires")
+                if isinstance(exp, (int, float)) and exp > 0:
+                    cookie_obj["expires"] = exp
+                to_add.append(cookie_obj)
+            if to_add:
+                context.add_cookies(to_add)
+                has_token = has_token or any(c.get("name") == "token" for c in to_add)
+                log(f"Restauradas {len(to_add)} cookie(s) de sesión desde globalapp_session.json.")
+        except Exception as e:
+            log(f"Aviso: no se pudo restaurar globalapp_session.json: {e}")
+
+    if not has_token and cloud_cookie and isinstance(cloud_cookie, str):
+        clean_val = cloud_cookie.strip()
+        if clean_val.startswith("token="):
+            clean_val = clean_val[len("token="):]
+        if clean_val:
+            try:
+                context.add_cookies([
+                    {
+                        "name": "token",
+                        "value": clean_val,
+                        "domain": ".globalapp.ar",
+                        "path": "/",
+                        "secure": True,
+                    }
+                ])
+                log("Cookie de sesión restaurada desde nube (cloud_session).")
+            except Exception as e:
+                log(f"Aviso: no se pudo inyectar cloudSessionCookie: {e}")
+
+
+def _bring_window_to_front(context, page):
+    """Restores a minimized browser window and focuses the active tab for human interaction."""
+    try:
+        cdp = context.new_cdp_session(page)
+        win = cdp.send("Browser.getWindowForTarget")
+        cdp.send("Browser.setWindowBounds", {
+            "windowId": win["windowId"],
+            "bounds": {"windowState": "normal"},
+        })
+    except Exception:
+        pass
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+
+
+def _is_globalapp_logged_in(page) -> bool:
+    try:
+        if "/login" in (page.url or ""):
+            return False
+        return (
+            page.get_by_role("link", name="Internaciones").count() > 0
+            or page.get_by_role("link", name="Quirofanos").count() > 0
+        )
+    except Exception:
+        return False
+
+
+def _has_human_verification_challenge(page) -> bool:
+    """Detects whether GlobalApp login currently displays a CAPTCHA / anti-bot verification widget."""
+    try:
+        for frame in page.frames:
+            f_url = (frame.url or "").lower()
+            if any(k in f_url for k in ("turnstile", "challenges.cloudflare", "recaptcha", "hcaptcha", "captcha")):
+                return True
+    except Exception:
+        pass
+
+    selectors = [
+        'iframe[src*="turnstile"]',
+        'iframe[src*="cloudflare"]',
+        'iframe[src*="recaptcha"]',
+        'iframe[src*="hcaptcha"]',
+        'iframe[src*="captcha"]',
+        '.cf-turnstile',
+        '[id*="turnstile"]',
+        '[class*="turnstile"]',
+        '.g-recaptcha',
+        '.h-captcha',
+        '[data-sitekey]',
+        'input[name="cf-turnstile-response"]',
+        'textarea[name="g-recaptcha-response"]',
+    ]
+    for sel in selectors:
+        try:
+            if page.locator(sel).count() > 0:
+                return True
+        except Exception:
+            pass
+
+    try:
+        if "/login" in (page.url or ""):
+            body_text = (page.locator("body").inner_text(timeout=1000) or "").lower()
+            if any(
+                phrase in body_text
+                for phrase in (
+                    "verify you are human",
+                    "verifica que eres humano",
+                    "verificá que sos humano",
+                    "no soy un robot",
+                    "i'm not a robot",
+                    "i am not a robot",
+                    "soy humano",
+                    "verificación de seguridad",
+                    "verificacion de seguridad",
+                    "esperá a que termine",
+                    "espera a que termine",
+                    "cloudflare",
+                    "checking your browser",
+                )
+            ):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _prefill_login_fields_if_empty(page, user_email: str, user_password: str):
+    """Pre-fills GlobalApp credentials when inputs are empty without submitting or touching challenges."""
+    try:
+        user_box = page.get_by_role("textbox", name="Ingrese su usuario")
+        if user_box.count() > 0 and not (user_box.first.input_value(timeout=1000) or "").strip():
+            user_box.first.fill(user_email)
+    except Exception:
+        pass
+    try:
+        pass_box = page.locator('input[type="password"]')
+        if pass_box.count() > 0 and not (pass_box.first.input_value(timeout=1000) or "").strip():
+            pass_box.first.fill(user_password)
+    except Exception:
+        pass
+
+
+def _wait_for_manual_login(
+    context,
+    page,
+    user_email: str,
+    user_password: str,
+    timeout_sec: int = 120,
+    emit_auth_event: bool = True,
+):
+    """Displays the login browser window and waits for an operator to complete sign-in / verification manually."""
+    _bring_window_to_front(context, page)
+    if emit_auth_event:
+        print("===GLOBALAPP_AUTH_REQUIRED===", flush=True)
+    log(
+        f"GlobalApp requiere inicio de sesión / verificación humana en ventana visible "
+        f"(esperando hasta {timeout_sec}s al operador)..."
+    )
+
+    prefilled = False
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            if page.is_closed():
+                raise GlobalappAuthRequiredError(
+                    "Se cerró la ventana de GlobalApp antes de completar el inicio de sesión."
+                )
+        except GlobalappAuthRequiredError:
+            raise
+        except Exception:
+            raise GlobalappAuthRequiredError(
+                "Se cerró la ventana de GlobalApp antes de completar el inicio de sesión."
+            )
+
+        if _is_globalapp_logged_in(page):
+            print("===GLOBALAPP_AUTH_OK===", flush=True)
+            log("Inicio de sesión manual en GlobalApp completado correctamente.")
+            return
+
+        if not prefilled and "/login" in (page.url or ""):
+            try:
+                if page.get_by_role("textbox", name="Ingrese su usuario").count() > 0:
+                    _prefill_login_fields_if_empty(page, user_email, user_password)
+                    prefilled = True
+            except Exception:
+                pass
+
+        page.wait_for_timeout(500)
+
+    raise GlobalappAuthRequiredError(
+        f"GlobalApp requiere completar la verificación humana manualmente en la PC de Quirófano "
+        f"(tiempo de espera de {timeout_sec}s agotado en {page.url})."
+    )
+
+
+def _login_globalapp(page, context, user_email: str, user_password: str, diagnostics: dict, action: str = "sync") -> dict:
+    """Verifies active GlobalApp session first without hitting /login; escalates to visible human login if verification appears."""
+    log("Verificando sesión activa en https://er.globalapp.ar/ ...")
+    page.goto("https://er.globalapp.ar/", timeout=30000)
+
+    # Check if persistent profile / restored cookies already have an active session (avoid hitting /login unnecessarily)
+    for _ in range(12):
+        page.wait_for_timeout(500)
+        if _is_globalapp_logged_in(page):
+            log("Sesión persistente activa en GlobalApp, omitiendo login.")
+            print("===GLOBALAPP_AUTH_OK===", flush=True)
+            return {"outcome": "reused", "had_challenge": False}
+        try:
+            if "/login" in (page.url or "") and (
+                page.get_by_role("textbox", name="Ingrese su usuario").count() > 0
+                or _has_human_verification_challenge(page)
+            ):
+                break
+        except Exception:
+            pass
+
+    if "/login" not in (page.url or ""):
+        log("Redirigiendo a https://er.globalapp.ar/login ...")
+        page.goto("https://er.globalapp.ar/login", timeout=30000)
+        page.wait_for_timeout(800)
+
+    if action == "login":
+        had_ch = _has_human_verification_challenge(page)
+        _wait_for_manual_login(
+            context,
+            page,
+            user_email,
+            user_password,
+            timeout_sec=180,
+            emit_auth_event=True,
+        )
+        return {"outcome": "login_manual", "had_challenge": had_ch}
+
+    # If GlobalApp already shows a CAPTCHA / human verification widget on /login, do NOT attempt automated submit
+    if _has_human_verification_challenge(page):
+        _wait_for_manual_login(
+            context,
+            page,
+            user_email,
+            user_password,
+            timeout_sec=120,
+            emit_auth_event=True,
+        )
+        return {"outcome": "login_manual", "had_challenge": True, "detail": "Verificación detectada antes de enviar login"}
 
     log("Iniciando sesión en https://er.globalapp.ar/login ...")
     _human_pause(page, 300, 800)
@@ -1151,26 +1549,54 @@ def _login_globalapp(page, user_email: str, user_password: str, diagnostics: dic
     _human_pause(page, 300, 750)
     page.get_by_role("button", name="Ingresar").click()
 
-    # Wait up to 15s for either navigation links to appear or a login error to surface
+    # Wait up to 15s for navigation shell, a human verification challenge, or a login error modal
     nav_ready = False
     for _ in range(30):
         page.wait_for_timeout(500)
-        try:
-            has_nav = (
-                page.get_by_role("link", name="Internaciones").count() > 0
-                or page.get_by_role("link", name="Quirofanos").count() > 0
+        if _is_globalapp_logged_in(page):
+            nav_ready = True
+            print("===GLOBALAPP_AUTH_OK===", flush=True)
+            break
+
+        if _has_human_verification_challenge(page):
+            _wait_for_manual_login(
+                context,
+                page,
+                user_email,
+                user_password,
+                timeout_sec=120,
+                emit_auth_event=True,
             )
-            if has_nav and "/login" not in page.url:
-                nav_ready = True
-                break
-        except Exception:
-            pass
+            return {"outcome": "login_manual", "had_challenge": True, "detail": "Verificación detectada tras enviar login"}
 
         modal_err = _extract_globalapp_modal_error(page)
         if modal_err:
+            if re.search(r"captcha|turnstile|verific|human|robot|403|429|token", modal_err, re.I):
+                log(f"GlobalApp solicitó verificación en login ({modal_err}). Pasando a login visible...")
+                _wait_for_manual_login(
+                    context,
+                    page,
+                    user_email,
+                    user_password,
+                    timeout_sec=120,
+                    emit_auth_event=True,
+                )
+                return {"outcome": "login_manual", "had_challenge": True, "detail": modal_err[:200]}
             raise RuntimeError(f"GlobalApp rechazó el login: {modal_err}")
 
     if not nav_ready:
+        if "/login" in (page.url or ""):
+            log("El login no completó automáticamente en /login; solicitando verificación manual en ventana visible...")
+            _wait_for_manual_login(
+                context,
+                page,
+                user_email,
+                user_password,
+                timeout_sec=120,
+                emit_auth_event=True,
+            )
+            return {"outcome": "login_manual", "had_challenge": True, "detail": "Login detenido en /login"}
+
         modal_err = _extract_globalapp_modal_error(page)
         net_tail = diagnostics["network_errors"][-1] if diagnostics and diagnostics.get("network_errors") else ""
         raise RuntimeError(
@@ -1178,6 +1604,8 @@ def _login_globalapp(page, user_email: str, user_password: str, diagnostics: dic
             + (f" | Modal: {modal_err}" if modal_err else "")
             + (f" | Red: {net_tail}" if net_tail else "")
         )
+
+    return {"outcome": "login_auto", "had_challenge": False}
 
 
 def _open_internacion_prestaciones(page, matching_row) -> bool:
@@ -1690,19 +2118,29 @@ def run_sync(payload: dict):
     profile_base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     profile_base_dir = os.path.join(profile_base, "PanelCirugias")
     os.makedirs(profile_base_dir, exist_ok=True)
+    session_file = _get_session_file_path(profile_base_dir)
+    cloud_cookie = str(payload.get("cloudSessionCookie") or "").strip()
 
     with sync_playwright() as p:
-        context = _launch_persistent_context(p, profile_base_dir, show_browser)
+        context = _launch_persistent_context(p, profile_base_dir, show_browser or action == "login")
+        _restore_globalapp_session(context, session_file, cloud_cookie=cloud_cookie)
         page = context.pages[0] if context.pages else context.new_page()
         diagnostics = _attach_diagnostics(page)
 
         try:
-            _login_globalapp(page, user_email, user_password, diagnostics)
+            auth_meta = _login_globalapp(page, context, user_email, user_password, diagnostics, action=action)
+            session_token, session_telemetry = _save_globalapp_session(context, page, session_file, auth_meta=auth_meta)
 
-            result = {"success": True, "action": action}
+            result = {"success": True, "action": action, "sessionTelemetry": session_telemetry}
+            if session_token:
+                result["sessionToken"] = session_token
+
+            if action == "login":
+                result["mode"] = "login_completed"
+                log("Sesión de GlobalApp verificada y guardada para sincronizaciones.")
 
             # 1. Si es únicamente sincronización de Arco en C (disparado tras 5s del checkbox)
-            if action == "arco_en_c_only":
+            elif action == "arco_en_c_only":
                 arco_res = sync_arco_en_c_in_internaciones(page, payload, diagnostics=diagnostics)
                 result.update(arco_res)
                 result["mode"] = "arco_en_c_only"
@@ -1744,6 +2182,19 @@ def run_sync(payload: dict):
                     arco_res = revert_arco_en_c_in_internaciones(page, payload, diagnostics=diagnostics)
                     result["arcoEnCRevertResult"] = arco_res
 
+            # Refresh saved session in case GlobalApp renewed token during navigation
+            if action != "login":
+                refreshed_token, refreshed_tel = _save_globalapp_session(
+                    context,
+                    page,
+                    session_file,
+                    auth_meta={"outcome": auth_meta.get("outcome"), "had_challenge": auth_meta.get("had_challenge")},
+                )
+                if refreshed_token:
+                    result["sessionToken"] = refreshed_token
+                if refreshed_tel:
+                    result["sessionTelemetry"] = refreshed_tel
+
             duration_ms = int((time.monotonic() - started_at) * 1000)
             result["duration_ms"] = duration_ms
             if run_log_path:
@@ -1756,6 +2207,25 @@ def run_sync(payload: dict):
 
         except Exception as e:
             duration_ms = int((time.monotonic() - started_at) * 1000)
+            is_auth_required = isinstance(e, GlobalappAuthRequiredError)
+            prev_meta = _read_saved_session_meta(session_file)
+            prev_sid = str(prev_meta.get("session_id") or "")
+            prev_login_at = prev_meta.get("login_at")
+            prev_last_alive = prev_meta.get("last_alive_at")
+            now_ts = time.time()
+            err_telemetry = {
+                "outcome": "challenge_required" if is_auth_required else "login_failed",
+                "hadChallenge": is_auth_required or bool(re.search(r"captcha|turnstile|verific|429", str(e), re.I)),
+                "hostName": socket.gethostname(),
+                "detail": str(e)[:240],
+            }
+            if prev_sid and prev_login_at:
+                try:
+                    err_telemetry["previousSessionId"] = prev_sid
+                    err_telemetry["previousSessionDurationSeconds"] = int(max(0, float(prev_last_alive or prev_login_at) - float(prev_login_at)))
+                    err_telemetry["previousSessionElapsedSeconds"] = int(max(0, now_ts - float(prev_login_at)))
+                except Exception:
+                    pass
             artifacts = _capture_error_artifacts(page, payload, action or "run_sync", str(e), exc=e, diagnostics=diagnostics)
             detail_parts = [str(e)]
             if artifacts.get("url"):
@@ -1765,6 +2235,8 @@ def run_sync(payload: dict):
             err_res = {
                 "success": False,
                 "action": action,
+                "authRequired": is_auth_required,
+                "sessionTelemetry": err_telemetry,
                 "error": " | ".join(detail_parts),
                 "screenshot": artifacts.get("screenshot"),
                 "log_file": artifacts.get("log_file"),
@@ -1778,7 +2250,10 @@ def run_sync(payload: dict):
             print("===GLOBALAPP_RESULT_END===", flush=True)
             sys.exit(1)
         finally:
-            context.close()
+            try:
+                context.close()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:

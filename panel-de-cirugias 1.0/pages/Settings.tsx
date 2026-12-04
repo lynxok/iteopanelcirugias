@@ -24,6 +24,7 @@ import Cie10Tab from '../components/settings/Cie10Tab';
 import NomencladorTab from '../components/settings/NomencladorTab';
 import PrintersTab from '../components/settings/PrintersTab';
 import ObsConfigTab from '../components/settings/ObsConfigTab';
+import GlobalappBridgeTab from '../components/settings/GlobalappBridgeTab';
 import { checkAccess } from '../src/lib/permissions';
 
 // Modals
@@ -115,6 +116,7 @@ const Settings: React.FC = () => {
         { id: 'signature', label: 'Mi Firma', icon: 'draw' },
         ...( (window as any).electronAPI ? [{ id: 'printers', label: 'Impresoras', icon: 'print' }] : [] ),
         ...( (window as any).electronAPI && hasObsAccess ? [{ id: 'obs_config', label: 'Grabación (OBS)', icon: 'videocam' }] : [] ),
+        ...( s.user?.role === 'SuperAdmin' ? [{ id: 'globalapp_bridge', label: 'Puente GlobalApp', icon: 'hub' }] : [] ),
         { id: 'holidays', label: 'Feriados y Asuetos', icon: 'event_busy' },
         { id: 'permissions', label: 'Permisos', icon: 'lock' }
     ];
@@ -467,6 +469,10 @@ const Settings: React.FC = () => {
 
                         {s.activeTab === 'obs_config' && (
                             <ObsConfigTab />
+                        )}
+
+                        {s.activeTab === 'globalapp_bridge' && (
+                            <GlobalappBridgeTab />
                         )}
 
                         {s.activeTab === 'bed_stats' && (

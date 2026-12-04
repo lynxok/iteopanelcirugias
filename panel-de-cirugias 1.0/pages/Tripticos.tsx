@@ -3,6 +3,12 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { supabase } from '../src/lib/supabase';
 import { useAuth } from '../src/lib/AuthContext';
 import {
+  getGlobalappCloudSessionCookie,
+  recordGlobalappSessionTelemetry,
+  saveGlobalappCloudSession,
+  setGlobalappAuthState
+} from '../src/lib/globalappSync';
+import {
   AoterProfessional,
   TripticoCirugia,
   TripticoSyncHistoryItem,
@@ -348,17 +354,29 @@ export const Tripticos: React.FC = () => {
         globalapp_patologia: d.globalapp_patologia || 'TRAUMATOLOGIA'
       }));
 
-      // Paso 1: Ejecutar scraper en GlobalApp
+      // Paso 1: Ejecutar scraper en GlobalApp (reutilizando cloud_session si existe)
+      const sessionCookie = await getGlobalappCloudSessionCookie().catch(() => null);
       const gaRes = await electronAPI.runTripticosScraper({
         action: 'relevar',
         desde: dateFrom,
         hasta: dateTo,
-        trauma_doctors: traumaDoctorsList
+        trauma_doctors: traumaDoctorsList,
+        ...(sessionCookie ? { session_cookie: sessionCookie } : {})
       });
 
       if (!gaRes || !gaRes.success) {
+        if (gaRes?.auth_required) {
+          await setGlobalappAuthState('auth_required', gaRes.error || 'GlobalApp requiere iniciar sesión manualmente.');
+        }
+        await recordGlobalappSessionTelemetry(gaRes, 'tripticos');
         throw new Error(gaRes?.error || 'Error al consultar cirugías en GlobalApp.');
       }
+
+      if (gaRes.session_token) {
+        await saveGlobalappCloudSession(gaRes.session_token);
+        await setGlobalappAuthState('ok');
+      }
+      await recordGlobalappSessionTelemetry(gaRes, 'tripticos');
 
       const rawGaPartes: TripticoCirugia[] = gaRes.partes || [];
 

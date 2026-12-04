@@ -22,7 +22,8 @@ const BROWSER_HEADERS: Record<string, string> = {
 // In-memory cache across warm Edge Function invocations to avoid repeated logins
 let cachedCookie: string | null = null;
 let cachedCookieTimestamp = 0;
-const COOKIE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+let cachedCookieObtainedAt = 0;
+const COOKIE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (actual validity checked on 401/403)
 
 let cachedPatologias: Array<{ id: number; patologia: string }> | null = null;
 let cachedPatologiasTimestamp = 0;
@@ -154,7 +155,81 @@ function toArgentinaUtcIso(dateStr: string, timeStr: string): string {
   return dt.toISOString();
 }
 
-async function readPersistedCookie(): Promise<string | null> {
+async function getSessionFingerprint(cookie: string): Promise<string | null> {
+  const clean = (cookie || "").replace(/^token=/, "").trim();
+  if (!clean) return null;
+  try {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(clean));
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
+function decodeJwtMeta(cookie: string): { tokenIat?: string; tokenExp?: string; tokenTtlSeconds?: number } {
+  const clean = (cookie || "").replace(/^token=/, "").trim();
+  const parts = clean.split(".");
+  if (parts.length < 2) return {};
+  try {
+    let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    b64 += "=".repeat((4 - (b64.length % 4)) % 4);
+    const jsonStr = atob(b64);
+    const payload = JSON.parse(jsonStr);
+    const out: { tokenIat?: string; tokenExp?: string; tokenTtlSeconds?: number } = {};
+    if (typeof payload?.iat === "number" && payload.iat > 0) {
+      out.tokenIat = new Date(payload.iat * 1000).toISOString();
+    }
+    if (typeof payload?.exp === "number" && payload.exp > 0) {
+      out.tokenExp = new Date(payload.exp * 1000).toISOString();
+    }
+    if (typeof payload?.iat === "number" && typeof payload?.exp === "number" && payload.exp > payload.iat) {
+      out.tokenTtlSeconds = Math.round(payload.exp - payload.iat);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function logSessionEvent(params: {
+  sessionId?: string | null;
+  eventType: "login_success" | "session_reused" | "session_expired" | "challenge_shown" | "login_failed";
+  cookie?: string | null;
+  durationSeconds?: number | null;
+  detail?: string | null;
+}): Promise<void> {
+  const sbUrl = Deno.env.get("SUPABASE_URL");
+  const sbKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!sbUrl || !sbKey) return;
+  try {
+    const sid = params.sessionId ?? (params.cookie ? await getSessionFingerprint(params.cookie) : null);
+    const jwt = params.cookie ? decodeJwtMeta(params.cookie) : {};
+    await fetch(`${sbUrl}/rest/v1/globalapp_session_events`, {
+      method: "POST",
+      headers: {
+        apikey: sbKey,
+        Authorization: `Bearer ${sbKey}`,
+        "Content-Profile": "quirofano",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        session_id: sid,
+        event_type: params.eventType,
+        source: "cloud",
+        host_name: "supabase-edge",
+        token_iat: jwt.tokenIat ?? null,
+        token_exp: jwt.tokenExp ?? null,
+        token_ttl_seconds: jwt.tokenTtlSeconds ?? null,
+        duration_seconds: params.durationSeconds ?? null,
+        detail: params.detail ? params.detail.slice(0, 240) : null,
+      }),
+    });
+  } catch {
+    // non-fatal telemetry
+  }
+}
+
+async function readPersistedCookieWithMeta(): Promise<{ cookie: string; lastSeenMs: number } | null> {
   const sbUrl = Deno.env.get("SUPABASE_URL");
   const sbKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   if (!sbUrl || !sbKey) return null;
@@ -170,10 +245,13 @@ async function readPersistedCookie(): Promise<string | null> {
     const rows = await resp.json();
     const row = Array.isArray(rows) ? rows[0] : null;
     if (!row?.host_info || !row?.last_seen) return null;
-    const ageMs = Date.now() - new Date(row.last_seen).getTime();
+    const lastSeenMs = new Date(row.last_seen).getTime();
+    const ageMs = Date.now() - lastSeenMs;
     if (isNaN(ageMs) || ageMs >= COOKIE_TTL_MS) return null;
     const parsed = JSON.parse(row.host_info);
-    return typeof parsed?.cookie === "string" && parsed.cookie.startsWith("token=") ? parsed.cookie : null;
+    return typeof parsed?.cookie === "string" && parsed.cookie.startsWith("token=")
+      ? { cookie: parsed.cookie, lastSeenMs }
+      : null;
   } catch {
     return null;
   }
@@ -204,19 +282,19 @@ async function savePersistedCookie(cookie: string): Promise<void> {
   }
 }
 
-async function loginGlobalapp(forceRefresh = false): Promise<string> {
+async function loginGlobalapp(forceRefresh = false, failedCookie?: string): Promise<{ cookie: string; isNewLogin: boolean; obtainedAtMs: number }> {
   const now = Date.now();
   if (!forceRefresh && cachedCookie && now - cachedCookieTimestamp < COOKIE_TTL_MS) {
-    return cachedCookie;
+    return { cookie: cachedCookie, isNewLogin: false, obtainedAtMs: cachedCookieObtainedAt || cachedCookieTimestamp };
   }
 
-  if (!forceRefresh) {
-    const dbCookie = await readPersistedCookie();
-    if (dbCookie) {
-      cachedCookie = dbCookie;
-      cachedCookieTimestamp = now;
-      return dbCookie;
-    }
+  // Always check DB cloud_session before calling /login-user (in case PC Quirófano already renewed it)
+  const dbMeta = await readPersistedCookieWithMeta();
+  if (dbMeta && (!forceRefresh || (failedCookie && dbMeta.cookie !== failedCookie))) {
+    cachedCookie = dbMeta.cookie;
+    cachedCookieTimestamp = now;
+    cachedCookieObtainedAt = dbMeta.lastSeenMs;
+    return { cookie: dbMeta.cookie, isNewLogin: false, obtainedAtMs: dbMeta.lastSeenMs };
   }
 
   const resp = await fetch(`${API_BASE}/usuarios/login-user`, {
@@ -235,6 +313,11 @@ async function loginGlobalapp(forceRefresh = false): Promise<string> {
 
   if (!resp.ok) {
     const errText = await resp.text();
+    const isChallenge = resp.status === 403 || resp.status === 429 || /captcha|turnstile|verific|token|robot/i.test(errText);
+    await logSessionEvent({
+      eventType: isChallenge ? "challenge_shown" : "login_failed",
+      detail: `HTTP ${resp.status}: ${errText}`,
+    });
     throw new Error(`Error login Globalapp (${resp.status}): ${errText}`);
   }
 
@@ -243,17 +326,22 @@ async function loginGlobalapp(forceRefresh = false): Promise<string> {
   if (match && match[1]) {
     cachedCookie = `token=${match[1]}`;
     cachedCookieTimestamp = now;
+    cachedCookieObtainedAt = now;
     await savePersistedCookie(cachedCookie);
-    return cachedCookie;
+    await logSessionEvent({ eventType: "login_success", cookie: cachedCookie });
+    return { cookie: cachedCookie, isNewLogin: true, obtainedAtMs: now };
   }
 
   const data = await resp.json().catch(() => ({}));
   if (data?.token) {
     cachedCookie = `token=${data.token}`;
     cachedCookieTimestamp = now;
+    cachedCookieObtainedAt = now;
     await savePersistedCookie(cachedCookie);
-    return cachedCookie;
+    await logSessionEvent({ eventType: "login_success", cookie: cachedCookie });
+    return { cookie: cachedCookie, isNewLogin: true, obtainedAtMs: now };
   }
+  await logSessionEvent({ eventType: "login_failed", detail: "No se recibió cookie token de Globalapp." });
   throw new Error("No se recibió cookie token de Globalapp.");
 }
 
@@ -483,14 +571,25 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    // 1. Login to Globalapp API (reuses cached session token when warm)
-    let cookie = await loginGlobalapp(false);
+    // 1. Login to Globalapp API (reuses cached / Quirófano-synced session token when valid)
+    const loginRes = await loginGlobalapp(false);
+    let cookie = loginRes.cookie;
 
-    // 2. Find patient by DNI (or name fallback); refresh login ONLY on 401/403 expired session
+    // 2. Find patient by DNI (or name fallback); refresh ONLY on 401/403 expired session
     let { patient, authFailed } = await findPatient(cookie, payload.patientDni, payload.patientName);
     if (authFailed) {
-      cookie = await loginGlobalapp(true);
+      const elapsedSec = loginRes.obtainedAtMs ? Math.max(0, Math.round((Date.now() - loginRes.obtainedAtMs) / 1000)) : null;
+      await logSessionEvent({
+        eventType: "session_expired",
+        cookie,
+        durationSeconds: elapsedSec,
+        detail: "API devolvió 401/403 en findPatient",
+      });
+      const refreshRes = await loginGlobalapp(true, cookie);
+      cookie = refreshRes.cookie;
       ({ patient } = await findPatient(cookie, payload.patientDni, payload.patientName));
+    } else if (!loginRes.isNewLogin) {
+      await logSessionEvent({ eventType: "session_reused", cookie });
     }
 
     if (!patient || !patient.id) {

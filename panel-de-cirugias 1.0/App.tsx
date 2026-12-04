@@ -108,7 +108,7 @@ const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       <Sidebar mobileOpen={mobileMenuOpen} setMobileOpen={setMobileMenuOpen} />
       
       {/* Main Content Area */}
-      <div className="flex-1 overflow-y-auto relative w-full flex flex-col print:static">
+      <div className="flex-1 min-w-0 overflow-y-auto relative w-full flex flex-col print:static">
         {children}
       </div>
       <OserSyncOverlay />

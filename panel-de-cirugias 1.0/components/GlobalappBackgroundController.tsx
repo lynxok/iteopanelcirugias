@@ -1,19 +1,78 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { supabase } from '../src/lib/supabase';
-import { logGlobalappAudit } from '../src/lib/globalappSync';
+import {
+    GLOBALAPP_AUTH_STATE_EVENT,
+    GLOBALAPP_BRIDGE_CONFIG_EVENT,
+    GLOBALAPP_BRIDGE_ENABLED_KEY,
+    isLocalGlobalappBridgeEnabled,
+    logGlobalappAudit,
+    runLocalGlobalappScraper,
+    setGlobalappAuthState,
+    syncLocalGlobalappBridgeFromAppConfig
+} from '../src/lib/globalappSync';
 
 /**
- * Background listener that runs only inside the Electron Desktop App.
- * Receives Globalapp synchronization requests sent from Tablets / Web browsers
+ * Background listener that runs only inside the Electron Desktop App
+ * when the local GlobalApp bridge switch is explicitly enabled on this PC.
+ * Receives Globalapp synchronization requests sent from Tablets / Web / non-bridge PCs
  * when a surgery is started, finished, or updated in the Technical Form.
  */
 export const GlobalappBackgroundController: React.FC = () => {
     const isElectron = !!(window as any).electronAPI?.runGlobalappScraper;
+    const [bridgeEnabled, setBridgeEnabled] = useState<boolean>(() => isLocalGlobalappBridgeEnabled());
     const processedRequestsRef = useRef<Set<string>>(new Set());
     const isRunningRef = useRef<boolean>(false);
+    const authBlockedRef = useRef<boolean>(false);
+    const bridgeEnabledRef = useRef<boolean>(bridgeEnabled);
+
+    useEffect(() => {
+        bridgeEnabledRef.current = bridgeEnabled;
+    }, [bridgeEnabled]);
 
     useEffect(() => {
         if (!isElectron) return;
+        const electronAPI = (window as any).electronAPI;
+        if (!electronAPI?.onGlobalappAuthState) return;
+        electronAPI.onGlobalappAuthState((data: { status?: string }) => {
+            if (!bridgeEnabledRef.current) return;
+            if (data?.status === 'auth_required') {
+                authBlockedRef.current = true;
+                setGlobalappAuthState('auth_required', 'GlobalApp solicitó verificación humana en PC Quirófano.');
+            } else if (data?.status === 'ok') {
+                authBlockedRef.current = false;
+                setGlobalappAuthState('ok');
+            }
+        });
+    }, [isElectron]);
+
+    useEffect(() => {
+        if (!isElectron) return;
+        let mounted = true;
+
+        syncLocalGlobalappBridgeFromAppConfig().then((enabled) => {
+            if (mounted) setBridgeEnabled(enabled);
+        });
+
+        const handleConfigChange = () => {
+            if (mounted) setBridgeEnabled(isLocalGlobalappBridgeEnabled());
+        };
+        const handleStorage = (e: StorageEvent) => {
+            if (e.key === GLOBALAPP_BRIDGE_ENABLED_KEY && mounted) {
+                setBridgeEnabled(isLocalGlobalappBridgeEnabled());
+            }
+        };
+
+        window.addEventListener(GLOBALAPP_BRIDGE_CONFIG_EVENT, handleConfigChange);
+        window.addEventListener('storage', handleStorage);
+        return () => {
+            mounted = false;
+            window.removeEventListener(GLOBALAPP_BRIDGE_CONFIG_EVENT, handleConfigChange);
+            window.removeEventListener('storage', handleStorage);
+        };
+    }, [isElectron]);
+
+    useEffect(() => {
+        if (!isElectron || !bridgeEnabled) return;
 
         const channel = supabase.channel('globalapp-sync-bridge');
 
@@ -31,11 +90,13 @@ export const GlobalappBackgroundController: React.FC = () => {
 
         const executeClaimedSync = async ({
             queueId,
+            attempts = 1,
             requestId,
             syncPayload,
             sourceLabel
         }: {
             queueId?: string | null;
+            attempts?: number;
             requestId?: string;
             syncPayload: any;
             sourceLabel: string;
@@ -43,13 +104,20 @@ export const GlobalappBackgroundController: React.FC = () => {
             isRunningRef.current = true;
             try {
                 console.log(`[GlobalappBridge] Ejecutando sincronización (${sourceLabel}):`, syncPayload);
-                const res = await (window as any).electronAPI.runGlobalappScraper(syncPayload);
+                const res = await runLocalGlobalappScraper((window as any).electronAPI, syncPayload);
+
+                if (res?.success) {
+                    authBlockedRef.current = false;
+                } else if (res?.authRequired) {
+                    authBlockedRef.current = true;
+                }
 
                 if (queueId) {
+                    const keepPendingForAuth = Boolean(res?.authRequired && attempts < 5);
                     await supabase
                         .from('globalapp_sync_queue')
                         .update({
-                            status: res?.success ? 'done' : 'error',
+                            status: res?.success ? 'done' : (keepPendingForAuth ? 'pending' : 'error'),
                             last_error: res?.success ? null : (res?.error || 'Error desconocido'),
                             updated_at: new Date().toISOString()
                         })
@@ -139,7 +207,7 @@ export const GlobalappBackgroundController: React.FC = () => {
         };
 
         const processQueue = async () => {
-            if (isRunningRef.current) return;
+            if (isRunningRef.current || authBlockedRef.current) return;
             try {
                 const { data: pending } = await supabase
                     .from('globalapp_sync_queue')
@@ -151,12 +219,13 @@ export const GlobalappBackgroundController: React.FC = () => {
                 if (!pending || pending.length === 0) return;
 
                 for (const item of pending) {
-                    if (isRunningRef.current) break;
+                    if (isRunningRef.current || authBlockedRef.current) break;
 
                     // Atomic claim: only one Electron PC can transition status from 'pending' -> 'processing'
+                    const nextAttempts = (item.attempts || 0) + 1;
                     const { data: claimed } = await supabase
                         .from('globalapp_sync_queue')
-                        .update({ status: 'processing', attempts: (item.attempts || 0) + 1, updated_at: new Date().toISOString() })
+                        .update({ status: 'processing', attempts: nextAttempts, updated_at: new Date().toISOString() })
                         .eq('id', item.id)
                         .eq('status', 'pending')
                         .select('*')
@@ -166,6 +235,7 @@ export const GlobalappBackgroundController: React.FC = () => {
 
                     await executeClaimedSync({
                         queueId: claimed.id,
+                        attempts: claimed.attempts || nextAttempts,
                         syncPayload: claimed.payload,
                         sourceLabel: 'Puente Globalapp (Cola)'
                     });
@@ -174,6 +244,17 @@ export const GlobalappBackgroundController: React.FC = () => {
                 // ignore queue poll errors
             }
         };
+
+        const handleAuthStateEvent = (e: Event) => {
+            const detail = (e as CustomEvent)?.detail;
+            if (detail?.status === 'auth_required') {
+                authBlockedRef.current = true;
+            } else if (detail?.status === 'ok') {
+                authBlockedRef.current = false;
+                processQueue();
+            }
+        };
+        window.addEventListener(GLOBALAPP_AUTH_STATE_EVENT, handleAuthStateEvent);
 
         upsertHeartbeat();
         processQueue();
@@ -186,8 +267,8 @@ export const GlobalappBackgroundController: React.FC = () => {
                 if (!syncPayload || !syncPayload.surgeryId) return;
 
                 if (queueId) {
-                    // If this PC is already busy, let an idle PC claim it (or processQueue will pick it up)
-                    if (isRunningRef.current) return;
+                    // If this PC is already busy or awaiting manual auth, leave pending in queue
+                    if (isRunningRef.current || authBlockedRef.current) return;
 
                     const { data: claimed } = await supabase
                         .from('globalapp_sync_queue')
@@ -201,6 +282,7 @@ export const GlobalappBackgroundController: React.FC = () => {
 
                     await executeClaimedSync({
                         queueId: claimed.id,
+                        attempts: claimed.attempts || 1,
                         requestId,
                         syncPayload: claimed.payload || syncPayload,
                         sourceLabel: 'Puente Globalapp (Tablet -> PC)'
@@ -231,9 +313,10 @@ export const GlobalappBackgroundController: React.FC = () => {
         return () => {
             clearInterval(heartbeatTimer);
             clearInterval(queueTimer);
+            window.removeEventListener(GLOBALAPP_AUTH_STATE_EVENT, handleAuthStateEvent);
             supabase.removeChannel(channel);
         };
-    }, [isElectron]);
+    }, [isElectron, bridgeEnabled]);
 
     return null;
 };

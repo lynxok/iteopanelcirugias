@@ -1,5 +1,485 @@
 import { supabase } from './supabase';
 
+export const GLOBALAPP_BRIDGE_ENABLED_KEY = 'globalapp_bridge_enabled';
+export const GLOBALAPP_BRIDGE_CONFIG_EVENT = 'globalapp-bridge-config-changed';
+export const GLOBALAPP_AUTH_STATE_EVENT = 'globalapp-auth-state-changed';
+
+export type GlobalappAuthStatus = 'ok' | 'auth_required';
+
+const CLOUD_SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function normalizeTokenCookie(rawToken?: string | null): string | null {
+    const clean = String(rawToken || '').trim();
+    if (!clean) return null;
+    return clean.startsWith('token=') ? clean : `token=${clean}`;
+}
+
+/** Persists a valid GlobalApp session cookie into globalapp_bridge_status (id='cloud_session') for Edge Function & Trípticos reuse. */
+export async function saveGlobalappCloudSession(rawToken: string): Promise<void> {
+    const cookie = normalizeTokenCookie(rawToken);
+    if (!cookie) return;
+    try {
+        await supabase.from('globalapp_bridge_status').upsert({
+            id: 'cloud_session',
+            last_seen: new Date().toISOString(),
+            host_info: JSON.stringify({ cookie })
+        }, { onConflict: 'id' });
+    } catch (err) {
+        console.warn('[GlobalappSync] No se pudo guardar cloud_session:', err);
+    }
+}
+
+/** Reads the persisted GlobalApp cloud_session cookie from Supabase if present and fresh. */
+export async function getGlobalappCloudSessionCookie(): Promise<string | null> {
+    try {
+        const { data } = await supabase
+            .from('globalapp_bridge_status')
+            .select('last_seen, host_info')
+            .eq('id', 'cloud_session')
+            .maybeSingle();
+        if (!data?.host_info || !data?.last_seen) return null;
+        const ageMs = Date.now() - new Date(data.last_seen).getTime();
+        if (isNaN(ageMs) || ageMs >= CLOUD_SESSION_MAX_AGE_MS) return null;
+        const parsed = JSON.parse(data.host_info);
+        return typeof parsed?.cookie === 'string' && parsed.cookie.startsWith('token=')
+            ? parsed.cookie
+            : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Updates GlobalApp interactive auth status in Supabase and notifies UI listeners. */
+export async function setGlobalappAuthState(status: GlobalappAuthStatus, message?: string | null): Promise<void> {
+    try {
+        await supabase.from('globalapp_bridge_status').upsert({
+            id: 'auth_state',
+            last_seen: new Date().toISOString(),
+            host_info: JSON.stringify({
+                status,
+                message: message || null,
+                updated_at: new Date().toISOString()
+            })
+        }, { onConflict: 'id' });
+    } catch (err) {
+        console.warn('[GlobalappSync] No se pudo actualizar auth_state:', err);
+    }
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(GLOBALAPP_AUTH_STATE_EVENT, {
+            detail: { status, message: message || null }
+        }));
+    }
+}
+
+/** Reads the current GlobalApp interactive auth status from Supabase. */
+export async function getGlobalappAuthState(): Promise<{ status: GlobalappAuthStatus; message: string | null; lastSeen: string | null }> {
+    try {
+        const { data } = await supabase
+            .from('globalapp_bridge_status')
+            .select('last_seen, host_info')
+            .eq('id', 'auth_state')
+            .maybeSingle();
+        if (!data?.host_info) {
+            return { status: 'ok', message: null, lastSeen: data?.last_seen || null };
+        }
+        const parsed = JSON.parse(data.host_info);
+        const status: GlobalappAuthStatus = parsed?.status === 'auth_required' ? 'auth_required' : 'ok';
+        return {
+            status,
+            message: parsed?.message || null,
+            lastSeen: data?.last_seen || null
+        };
+    } catch {
+        return { status: 'ok', message: null, lastSeen: null };
+    }
+}
+
+export interface GlobalappSessionEventRow {
+    id: string;
+    session_id: string | null;
+    event_type: 'login_success' | 'session_reused' | 'session_expired' | 'challenge_shown' | 'login_failed';
+    source: string;
+    host_name: string | null;
+    token_iat: string | null;
+    token_exp: string | null;
+    token_ttl_seconds: number | null;
+    duration_seconds: number | null;
+    detail: string | null;
+    created_at: string;
+}
+
+export interface GlobalappDailyAuditStat {
+    day: string;
+    ok: number;
+    errors: number;
+    reused: number;
+    newLogins: number;
+    challengesOr429: number;
+}
+
+export interface GlobalappSessionStats {
+    days: number;
+    totalLogins: number;
+    totalReused: number;
+    totalChallenges: number;
+    totalExpirations: number;
+    totalFailures: number;
+    reuseRatePct: number | null;
+    challengeRatePct: number | null;
+    avgDurationSec: number | null;
+    minDurationSec: number | null;
+    maxDurationSec: number | null;
+    sampleCount: number;
+    tokenTtlSec: number | null;
+    currentTokenExp: string | null;
+    currentSessionAgeSec: number | null;
+    recentEvents: GlobalappSessionEventRow[];
+    historicalDaily: GlobalappDailyAuditStat[];
+}
+
+/** Decodes iat/exp timestamps from a GlobalApp JWT cookie string without exposing the token secret. */
+export function decodeGlobalappJwtMeta(rawToken?: string | null): {
+    tokenIat: string | null;
+    tokenExp: string | null;
+    tokenTtlSeconds: number | null;
+} {
+    const clean = String(rawToken || '').replace(/^token=/, '').trim();
+    const parts = clean.split('.');
+    if (parts.length < 2) return { tokenIat: null, tokenExp: null, tokenTtlSeconds: null };
+    try {
+        let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        b64 += '='.repeat((4 - (b64.length % 4)) % 4);
+        const payload = JSON.parse(atob(b64));
+        const iat = typeof payload?.iat === 'number' && payload.iat > 0 ? payload.iat : null;
+        const exp = typeof payload?.exp === 'number' && payload.exp > 0 ? payload.exp : null;
+        return {
+            tokenIat: iat ? new Date(iat * 1000).toISOString() : null,
+            tokenExp: exp ? new Date(exp * 1000).toISOString() : null,
+            tokenTtlSeconds: iat && exp && exp > iat ? Math.round(exp - iat) : null
+        };
+    } catch {
+        return { tokenIat: null, tokenExp: null, tokenTtlSeconds: null };
+    }
+}
+
+/** Persists session lifecycle telemetry returned by local Electron / Trípticos scrapers into globalapp_session_events. */
+export async function recordGlobalappSessionTelemetry(
+    res: any,
+    source: 'electron' | 'tripticos'
+): Promise<void> {
+    const tel = res?.sessionTelemetry;
+    if (!tel || typeof tel !== 'object') return;
+    try {
+        const rows: any[] = [];
+        const jwtFallback = decodeGlobalappJwtMeta(res?.sessionToken || res?.session_token);
+        const tokenIat = tel.tokenIat || jwtFallback.tokenIat || null;
+        const tokenExp = tel.tokenExp || jwtFallback.tokenExp || null;
+        const tokenTtlSeconds = typeof tel.tokenTtlSeconds === 'number'
+            ? tel.tokenTtlSeconds
+            : jwtFallback.tokenTtlSeconds;
+
+        if (tel.previousSessionId && tel.outcome !== 'reused') {
+            rows.push({
+                session_id: String(tel.previousSessionId),
+                event_type: 'session_expired',
+                source,
+                host_name: tel.hostName || null,
+                duration_seconds: typeof tel.previousSessionDurationSeconds === 'number'
+                    ? tel.previousSessionDurationSeconds
+                    : (typeof tel.previousSessionElapsedSeconds === 'number' ? tel.previousSessionElapsedSeconds : null),
+                detail: tel.outcome === 'challenge_required'
+                    ? 'Sesión expiró y GlobalApp pidió verificación humana'
+                    : 'Sesión anterior reemplazada por nuevo login'
+            });
+        }
+
+        if (tel.hadChallenge) {
+            rows.push({
+                session_id: tel.sessionId ? String(tel.sessionId) : null,
+                event_type: 'challenge_shown',
+                source,
+                host_name: tel.hostName || null,
+                token_iat: tokenIat,
+                token_exp: tokenExp,
+                token_ttl_seconds: tokenTtlSeconds,
+                detail: tel.detail || 'Verificación humana (checkbox) en login de GlobalApp'
+            });
+        }
+
+        if (tel.outcome === 'reused') {
+            rows.push({
+                session_id: tel.sessionId ? String(tel.sessionId) : null,
+                event_type: 'session_reused',
+                source,
+                host_name: tel.hostName || null,
+                token_iat: tokenIat,
+                token_exp: tokenExp,
+                token_ttl_seconds: tokenTtlSeconds,
+                duration_seconds: typeof tel.currentSessionAgeSeconds === 'number' ? tel.currentSessionAgeSeconds : null
+            });
+        } else if (tel.outcome === 'login_auto' || tel.outcome === 'login_manual') {
+            rows.push({
+                session_id: tel.sessionId ? String(tel.sessionId) : null,
+                event_type: 'login_success',
+                source,
+                host_name: tel.hostName || null,
+                token_iat: tokenIat,
+                token_exp: tokenExp,
+                token_ttl_seconds: tokenTtlSeconds,
+                detail: tel.outcome === 'login_manual' ? 'Login completado manualmente en ventana visible' : 'Login automático sin verificación'
+            });
+        } else if (tel.outcome === 'login_failed') {
+            rows.push({
+                session_id: tel.sessionId ? String(tel.sessionId) : null,
+                event_type: 'login_failed',
+                source,
+                host_name: tel.hostName || null,
+                detail: tel.detail || 'Error de login en GlobalApp'
+            });
+        }
+
+        if (rows.length > 0) {
+            await supabase.from('globalapp_session_events').insert(rows);
+        }
+    } catch (err) {
+        console.warn('[GlobalappSync] Error guardando telemetría de sesión:', err);
+    }
+}
+
+/** Aggregates GlobalApp session lifetime, JWT TTL, reuse rate, challenge rate and historical daily summary. */
+export async function fetchGlobalappSessionStats(days: number = 14): Promise<GlobalappSessionStats> {
+    const sinceIso = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+
+    const [{ data: eventsData }, { data: auditData }, { data: cloudRow }] = await Promise.all([
+        supabase
+            .from('globalapp_session_events')
+            .select('*')
+            .gte('created_at', sinceIso)
+            .order('created_at', { ascending: false })
+            .limit(500),
+        supabase
+            .from('audit_logs')
+            .select('created_at, action, meta')
+            .in('action', ['SYNC_GLOBALAPP', 'SYNC_GLOBALAPP_ERROR'])
+            .gte('created_at', sinceIso)
+            .order('created_at', { ascending: false })
+            .limit(400),
+        supabase
+            .from('globalapp_bridge_status')
+            .select('last_seen, host_info')
+            .eq('id', 'cloud_session')
+            .maybeSingle()
+    ]);
+
+    const events = (eventsData || []) as GlobalappSessionEventRow[];
+
+    let totalLogins = 0;
+    let totalReused = 0;
+    let totalChallenges = 0;
+    let totalExpirations = 0;
+    let totalFailures = 0;
+    const durations: number[] = [];
+    let tokenTtlSec: number | null = null;
+    let currentTokenExp: string | null = null;
+
+    // Decode live cloud_session token metadata if present
+    if (cloudRow?.host_info) {
+        try {
+            const parsed = JSON.parse(cloudRow.host_info);
+            if (parsed?.cookie) {
+                const jwt = decodeGlobalappJwtMeta(parsed.cookie);
+                if (jwt.tokenTtlSeconds) tokenTtlSec = jwt.tokenTtlSeconds;
+                if (jwt.tokenExp) currentTokenExp = jwt.tokenExp;
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    // Track earliest/latest timestamps per session_id to derive durations when explicit duration_seconds is null
+    const sessionBounds = new Map<string, { loginAt?: number; lastAliveAt?: number; expiredAt?: number }>();
+
+    for (const ev of events) {
+        if (ev.event_type === 'login_success') totalLogins++;
+        else if (ev.event_type === 'session_reused') totalReused++;
+        else if (ev.event_type === 'challenge_shown') totalChallenges++;
+        else if (ev.event_type === 'session_expired') totalExpirations++;
+        else if (ev.event_type === 'login_failed') totalFailures++;
+
+        if (tokenTtlSec === null && typeof ev.token_ttl_seconds === 'number' && ev.token_ttl_seconds > 0) {
+            tokenTtlSec = ev.token_ttl_seconds;
+        }
+        if (currentTokenExp === null && ev.token_exp && (ev.event_type === 'login_success' || ev.event_type === 'session_reused')) {
+            currentTokenExp = ev.token_exp;
+        }
+
+        if (ev.event_type === 'session_expired' && typeof ev.duration_seconds === 'number' && ev.duration_seconds > 0) {
+            durations.push(ev.duration_seconds);
+        }
+
+        if (ev.session_id) {
+            const ts = new Date(ev.created_at).getTime();
+            const cur = sessionBounds.get(ev.session_id) || {};
+            if (ev.event_type === 'login_success') {
+                cur.loginAt = cur.loginAt ? Math.min(cur.loginAt, ts) : ts;
+            } else if (ev.event_type === 'session_reused') {
+                cur.lastAliveAt = cur.lastAliveAt ? Math.max(cur.lastAliveAt, ts) : ts;
+            } else if (ev.event_type === 'session_expired') {
+                cur.expiredAt = cur.expiredAt ? Math.max(cur.expiredAt, ts) : ts;
+            }
+            sessionBounds.set(ev.session_id, cur);
+        }
+    }
+
+    if (durations.length === 0) {
+        for (const b of sessionBounds.values()) {
+            const endTs = b.expiredAt || b.lastAliveAt;
+            if (b.loginAt && endTs && endTs > b.loginAt) {
+                durations.push(Math.round((endTs - b.loginAt) / 1000));
+            }
+        }
+    }
+
+    const avgDurationSec = durations.length > 0
+        ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
+        : null;
+    const minDurationSec = durations.length > 0 ? Math.min(...durations) : null;
+    const maxDurationSec = durations.length > 0 ? Math.max(...durations) : null;
+
+    const latestLogin = events.find((e) => e.event_type === 'login_success');
+    const currentSessionAgeSec = latestLogin
+        ? Math.max(0, Math.round((Date.now() - new Date(latestLogin.created_at).getTime()) / 1000))
+        : (cloudRow?.last_seen ? Math.max(0, Math.round((Date.now() - new Date(cloudRow.last_seen).getTime()) / 1000)) : null);
+
+    const authTotal = totalReused + totalLogins;
+    const reuseRatePct = authTotal > 0 ? Math.round((totalReused / authTotal) * 100) : null;
+    const challengeDenominator = Math.max(totalLogins, totalChallenges);
+    const challengeRatePct = challengeDenominator > 0 ? Math.round((totalChallenges / challengeDenominator) * 100) : null;
+
+    // Aggregate daily history from audit_logs so user sees historical baseline immediately
+    const dailyMap = new Map<string, GlobalappDailyAuditStat>();
+    for (const row of (auditData || []) as any[]) {
+        const dt = new Date(row.created_at);
+        const arDay = dt.toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
+        const cur = dailyMap.get(arDay) || { day: arDay, ok: 0, errors: 0, reused: 0, newLogins: 0, challengesOr429: 0 };
+        if (row.action === 'SYNC_GLOBALAPP') cur.ok++;
+        else cur.errors++;
+
+        const logText = Array.isArray(row.meta?.log_lines) ? row.meta.log_lines.join(' ') : '';
+        const errText = String(row.meta?.error || '');
+        if (/Sesión persistente activa|Sesión de GlobalApp reutilizada/i.test(logText)) cur.reused++;
+        else if (/Iniciando sesión|Verificando sesión activa|login visible/i.test(logText)) cur.newLogins++;
+        if (/verific|captcha|turnstile|429/i.test(errText)) cur.challengesOr429++;
+
+        dailyMap.set(arDay, cur);
+    }
+
+    const historicalDaily = Array.from(dailyMap.values()).sort((a, b) => b.day.localeCompare(a.day));
+
+    return {
+        days,
+        totalLogins,
+        totalReused,
+        totalChallenges,
+        totalExpirations,
+        totalFailures,
+        reuseRatePct,
+        challengeRatePct,
+        avgDurationSec,
+        minDurationSec,
+        maxDurationSec,
+        sampleCount: durations.length,
+        tokenTtlSec,
+        currentTokenExp,
+        currentSessionAgeSec,
+        recentEvents: events.slice(0, 15),
+        historicalDaily
+    };
+}
+
+/** Executes the local Electron GlobalApp scraper, attaching cloudSessionCookie and persisting any returned sessionToken/auth state. */
+export async function runLocalGlobalappScraper(electronAPI: any, payload: any): Promise<any> {
+    const cloudSessionCookie = payload?.cloudSessionCookie || (await getGlobalappCloudSessionCookie().catch(() => null));
+    const enrichedPayload = cloudSessionCookie
+        ? { ...payload, cloudSessionCookie }
+        : payload;
+    const res = await electronAPI.runGlobalappScraper(enrichedPayload);
+    if (res?.success) {
+        if (res.sessionToken) {
+            await saveGlobalappCloudSession(res.sessionToken);
+        }
+        await setGlobalappAuthState('ok');
+    } else if (res?.authRequired) {
+        await setGlobalappAuthState('auth_required', res.error || 'GlobalApp requiere verificación manual.');
+    }
+    await recordGlobalappSessionTelemetry(res, 'electron');
+    return res;
+}
+
+/** Opens a visible GlobalApp login window on this Electron PC so the operator can complete any human verification once and share the session. */
+export async function triggerGlobalappInteractiveLogin(): Promise<{ success: boolean; mode?: string; sessionToken?: string; error?: string; authRequired?: boolean }> {
+    const electronAPI = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+    if (!electronAPI?.runGlobalappScraper) {
+        return { success: false, error: 'El inicio de sesión visible solo está disponible desde la app de escritorio.' };
+    }
+    return runLocalGlobalappScraper(electronAPI, {
+        surgeryId: 'manual-login',
+        action: 'login',
+        showBrowser: true,
+        patientDni: '',
+        patientName: ''
+    });
+}
+
+/** Returns true only if this PC was explicitly enabled as a GlobalApp Electron bridge (defaults to OFF). */
+export function isLocalGlobalappBridgeEnabled(): boolean {
+    try {
+        return typeof window !== 'undefined' && window.localStorage?.getItem(GLOBALAPP_BRIDGE_ENABLED_KEY) === 'true';
+    } catch {
+        return false;
+    }
+}
+
+/** Persists the local GlobalApp bridge flag in localStorage + Electron app-config.json and notifies listeners. */
+export async function setLocalGlobalappBridgeEnabled(enabled: boolean): Promise<void> {
+    try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(GLOBALAPP_BRIDGE_ENABLED_KEY, enabled ? 'true' : 'false');
+        }
+        const electronAPI = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+        if (electronAPI?.setAppPreference) {
+            await electronAPI.setAppPreference('globalappBridgeEnabled', enabled);
+        }
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(GLOBALAPP_BRIDGE_CONFIG_EVENT, { detail: { enabled } }));
+        }
+    } catch (err) {
+        console.warn('[GlobalappBridge] No se pudo guardar preferencia local:', err);
+    }
+}
+
+/** Syncs localStorage with Electron app-config.json so the setting survives cache clears and dev/prod origins. */
+export async function syncLocalGlobalappBridgeFromAppConfig(): Promise<boolean> {
+    try {
+        const electronAPI = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+        if (!electronAPI?.getAppPreference) {
+            return isLocalGlobalappBridgeEnabled();
+        }
+        const pref = await electronAPI.getAppPreference('globalappBridgeEnabled');
+        const enabled = pref === true;
+        const prev = isLocalGlobalappBridgeEnabled();
+        if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(GLOBALAPP_BRIDGE_ENABLED_KEY, enabled ? 'true' : 'false');
+        }
+        if (prev !== enabled && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent(GLOBALAPP_BRIDGE_CONFIG_EVENT, { detail: { enabled } }));
+        }
+        return enabled;
+    } catch {
+        return isLocalGlobalappBridgeEnabled();
+    }
+}
+
 export interface GlobalappSyncPayload {
     surgeryId: string;
     action: 'start' | 'finish' | 'sync' | 'arco_en_c_only' | 'arco_en_c_revert';
@@ -313,14 +793,19 @@ export async function triggerGlobalappSync(
     }
 
     const electronAPI = (window as any).electronAPI;
+    const canRunLocalScraper = Boolean(
+        electronAPI &&
+        typeof electronAPI.runGlobalappScraper === 'function' &&
+        (showBrowser || isLocalGlobalappBridgeEnabled())
+    );
 
     // A. Acción exclusiva Arco en C (disparada tras 5 segundos de marcar el checkbox en vivo)
     if (action === 'arco_en_c_only') {
         const syncPayload = { ...payload, triggerPac: true };
-        if (electronAPI && typeof electronAPI.runGlobalappScraper === 'function') {
+        if (canRunLocalScraper) {
             try {
                 console.log('[GlobalappSync] Ejecutando scraper de Arco en C localmente en Electron (con PAC)...', syncPayload);
-                const res = await electronAPI.runGlobalappScraper(syncPayload);
+                const res = await runLocalGlobalappScraper(electronAPI, syncPayload);
                 if (res?.success) {
                     await supabase
                         .from('surgery_forms')
@@ -389,10 +874,10 @@ export async function triggerGlobalappSync(
     // A2. Reversión / Eliminación de Arco en C (disparada tras destildar el checkbox)
     if (action === 'arco_en_c_revert') {
         const syncPayload = { ...payload, action: 'arco_en_c_revert' as const };
-        if (electronAPI && typeof electronAPI.runGlobalappScraper === 'function') {
+        if (canRunLocalScraper) {
             try {
                 console.log('[GlobalappSync] Ejecutando eliminación de Arco en C localmente en Electron...', syncPayload);
-                const res = await electronAPI.runGlobalappScraper(syncPayload);
+                const res = await runLocalGlobalappScraper(electronAPI, syncPayload);
                 if (res?.success) {
                     await supabase
                         .from('surgery_forms')
@@ -465,8 +950,8 @@ export async function triggerGlobalappSync(
             // pero NUNCA se pulsa el botón PAC (triggerPac: false), ya que PAC es exclusivamente para enviar el worklist al tildar en vivo.
             if (payload.arcoEnC) {
                 const arcoPayload = { ...payload, action: 'arco_en_c_only' as const, triggerPac: false };
-                if (electronAPI && typeof electronAPI.runGlobalappScraper === 'function') {
-                    electronAPI.runGlobalappScraper(arcoPayload).then(async (arcoRes: any) => {
+                if (canRunLocalScraper) {
+                    runLocalGlobalappScraper(electronAPI, arcoPayload).then(async (arcoRes: any) => {
                         if (arcoRes?.success) {
                             await supabase
                                 .from('surgery_forms')
@@ -503,8 +988,8 @@ export async function triggerGlobalappSync(
             } else if (!payload.arcoEnC && payload.arcoEnCSynced) {
                 // Si fue destildado y estaba sincronizado previamente, revertir/eliminar en GlobalApp
                 const revertPayload = { ...payload, action: 'arco_en_c_revert' as const };
-                if (electronAPI && typeof electronAPI.runGlobalappScraper === 'function') {
-                    electronAPI.runGlobalappScraper(revertPayload).then(async (arcoRes: any) => {
+                if (canRunLocalScraper) {
+                    runLocalGlobalappScraper(electronAPI, revertPayload).then(async (arcoRes: any) => {
                         if (arcoRes?.success) {
                             await supabase
                                 .from('surgery_forms')
@@ -545,7 +1030,7 @@ export async function triggerGlobalappSync(
 
         if (cloudRes && !cloudRes.success) {
             const errStr = String(cloudRes.error || '');
-            const isRateOrAuthLimit = /429|too many requests|error login globalapp|fetch failed|timeout|502|503|504/i.test(errStr);
+            const isRateOrAuthLimit = /429|too many requests|error login globalapp|no se recibió cookie token|captcha|turnstile|verific|401|403|fetch failed|timeout|502|503|504/i.test(errStr);
             if (!isRateOrAuthLimit) {
                 console.warn('[GlobalappSync] Respuesta con alerta de globalapp-sync:', cloudRes.error);
                 await logGlobalappAudit({
@@ -569,11 +1054,11 @@ export async function triggerGlobalappSync(
         console.warn('[GlobalappSync] Excepción en Edge Function, intentando fallback...', cloudErr);
     }
 
-    // 2. Fallback: If running inside Electron Desktop App, execute Playwright scraper locally
-    if (electronAPI && typeof electronAPI.runGlobalappScraper === 'function') {
+    // 2. Fallback: If running inside an enabled Electron bridge (or explicit showBrowser), execute Playwright scraper locally
+    if (canRunLocalScraper) {
         try {
             console.log('[GlobalappSync] Ejecutando scraper localmente en Electron (fallback)...', payload);
-            const res = await electronAPI.runGlobalappScraper(payload);
+            const res = await runLocalGlobalappScraper(electronAPI, payload);
             if (res?.success) {
                 if (payload.arcoEnC) {
                     await supabase

@@ -9,7 +9,11 @@ import { SurgeryPDF } from './SurgeryPDF';
 import SignaturePad from 'react-signature-canvas';
 import { useRef } from 'react';
 import { ObsRecordingSection } from './surgery-detail/ObsRecordingSection';
-import { triggerGlobalappSync } from '../src/lib/globalappSync';
+import {
+    GLOBALAPP_BRIDGE_CONFIG_EVENT,
+    isLocalGlobalappBridgeEnabled,
+    triggerGlobalappSync
+} from '../src/lib/globalappSync';
 
 
 interface SurgeryFormProps {
@@ -204,10 +208,14 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
 
                     const res = await triggerGlobalappSync(surgery.id, 'arco_en_c_revert');
                     if (res?.success) {
-                        setArcoEnCSynced(false);
-                        setArcoEnCStatusMsg('Arco en C eliminado de GlobalApp');
-                        await upsertArcoEnCForm({ arco_en_c: false, arco_en_c_synced: false });
-                        setTimeout(() => setArcoEnCStatusMsg(null), 4000);
+                        if (res.delegated || res.queued) {
+                            setArcoEnCStatusMsg(res.queued ? 'Reversión encolada para PC Quirófano...' : 'Enviado a PC Quirófano...');
+                        } else {
+                            setArcoEnCSynced(false);
+                            setArcoEnCStatusMsg('Arco en C eliminado de GlobalApp');
+                            await upsertArcoEnCForm({ arco_en_c: false, arco_en_c_synced: false });
+                            setTimeout(() => setArcoEnCStatusMsg(null), 4000);
+                        }
                     } else {
                         setArcoEnCStatusMsg(res?.error || 'Aviso al revertir en GlobalApp');
                     }
@@ -262,8 +270,8 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
 
                 const res = await triggerGlobalappSync(surgery.id, 'arco_en_c_only', false, overrides);
                 if (res?.success) {
-                    if (res.delegated) {
-                        setArcoEnCStatusMsg('Enviado a PC Quirófano...');
+                    if (res.delegated || res.queued) {
+                        setArcoEnCStatusMsg(res.queued ? 'Encolado para PC Quirófano...' : 'Enviado a PC Quirófano...');
                     } else {
                         setArcoEnCSynced(true);
                         setArcoEnCStatusMsg('Cargado en GlobalApp (PAC)');
@@ -297,9 +305,21 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
         };
     }, []);
 
-    // Escuchar respuestas de sincronización de Globalapp emitidas por la PC de Quirófano (para Tablets/Web)
+    // Escuchar respuestas de sincronización de Globalapp emitidas por la PC de Quirófano (para Tablets/Web/PCs sin puente local)
+    const [localGlobalappBridge, setLocalGlobalappBridge] = useState<boolean>(() =>
+        Boolean((window as any).electronAPI?.runGlobalappScraper && isLocalGlobalappBridgeEnabled())
+    );
+
     useEffect(() => {
-        if ((window as any).electronAPI?.runGlobalappScraper) return;
+        const updateBridgeMode = () => {
+            setLocalGlobalappBridge(Boolean((window as any).electronAPI?.runGlobalappScraper && isLocalGlobalappBridgeEnabled()));
+        };
+        window.addEventListener(GLOBALAPP_BRIDGE_CONFIG_EVENT, updateBridgeMode);
+        return () => window.removeEventListener(GLOBALAPP_BRIDGE_CONFIG_EVENT, updateBridgeMode);
+    }, []);
+
+    useEffect(() => {
+        if (localGlobalappBridge) return;
 
         const channel = supabase.channel('globalapp-sync-bridge');
         channel
@@ -345,7 +365,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
         return () => {
             supabase.removeChannel(channel);
         };
-    }, [surgery.id]);
+    }, [surgery.id, localGlobalappBridge]);
 
     // Items States
     const [items, setItems] = useState<FormItem[]>([]);
@@ -1293,7 +1313,7 @@ const SurgeryForm: React.FC<SurgeryFormProps> = ({ surgery, onClose, onSave, onM
                                         }
                                         const res = await triggerGlobalappSync(surgery.id, 'sync', showBrowser, { startTime: hcc, endTime: hfc });
                                         if (res?.success) {
-                                            setGlobalappStatusMsg(res.delegated ? 'Enviado a PC Quirófano' : 'Globalapp Sincronizado');
+                                            setGlobalappStatusMsg(res.delegated || res.queued ? 'Enviado a PC Quirófano' : 'Globalapp Sincronizado');
                                         } else {
                                             setGlobalappStatusMsg('No sincronizado');
                                             if (res?.error) {

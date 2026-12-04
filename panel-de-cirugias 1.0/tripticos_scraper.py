@@ -15,10 +15,14 @@ import os
 import re
 import json
 import time
+import hashlib
+import base64
+import socket
 import urllib.request
 import urllib.parse
+import urllib.error
 import http.cookiejar
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 def log(msg: str):
     print(f"[TRIPTICOS_LOG] {msg}", flush=True)
@@ -35,15 +39,130 @@ def load_aoter_catalog():
         log(f"Error cargando catálogo AOTER: {e}")
         return {}
 
-def login_globalapp(email, password):
+def _get_local_session_file() -> str:
+    profile_base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    session_dir = os.path.join(profile_base, "PanelCirugias")
+    os.makedirs(session_dir, exist_ok=True)
+    return os.path.join(session_dir, "globalapp_session.json")
+
+
+def _normalize_token_cookie(raw_token: str) -> str:
+    clean = str(raw_token or "").strip()
+    if not clean:
+        return ""
+    return clean if clean.startswith("token=") else f"token={clean}"
+
+
+def _load_candidate_tokens(payload: dict) -> list:
+    """Returns deduplicated GlobalApp 'token=...' cookies from local session file and Supabase cloud_session."""
+    candidates = []
+    session_file = _get_local_session_file()
+    if os.path.exists(session_file):
+        try:
+            with open(session_file, "r", encoding="utf-8") as sf:
+                state = json.load(sf)
+            tok = _normalize_token_cookie(state.get("token_cookie") or "")
+            if not tok:
+                for c in (state.get("cookies") or []):
+                    if c.get("name") == "token" and c.get("value") and "globalapp.ar" in str(c.get("domain") or ""):
+                        tok = _normalize_token_cookie(c["value"])
+                        break
+            if tok:
+                candidates.append(tok)
+        except Exception:
+            pass
+
+    cloud_tok = _normalize_token_cookie(payload.get("session_cookie") or "")
+    if cloud_tok and cloud_tok not in candidates:
+        candidates.append(cloud_tok)
+    return candidates
+
+
+def _session_fingerprint(token_cookie: str) -> str:
+    norm = _normalize_token_cookie(token_cookie)
+    if not norm:
+        return ""
+    raw = norm[len("token="):]
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _decode_jwt_meta(token_cookie: str) -> dict:
+    norm = _normalize_token_cookie(token_cookie)
+    if not norm:
+        return {}
+    raw = norm[len("token="):]
+    parts = raw.split(".")
+    if len(parts) < 2:
+        return {}
+    try:
+        b64 = parts[1].replace("-", "+").replace("_", "/")
+        b64 += "=" * ((4 - len(b64) % 4) % 4)
+        payload = json.loads(base64.b64decode(b64).decode("utf-8"))
+        out = {}
+        iat = payload.get("iat")
+        exp = payload.get("exp")
+        if isinstance(iat, (int, float)) and iat > 0:
+            out["tokenIat"] = datetime.fromtimestamp(iat, tz=timezone.utc).isoformat()
+        if isinstance(exp, (int, float)) and exp > 0:
+            out["tokenExp"] = datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
+        if isinstance(iat, (int, float)) and isinstance(exp, (int, float)) and exp > iat:
+            out["tokenTtlSeconds"] = int(exp - iat)
+        return out
+    except Exception:
+        return {}
+
+
+def _save_token_to_local_session(token_cookie: str):
+    norm = _normalize_token_cookie(token_cookie)
+    if not norm:
+        return
+    tok_val = norm[len("token="):]
+    sid = _session_fingerprint(norm)
+    now_ts = time.time()
+    session_file = _get_local_session_file()
+    try:
+        state = {}
+        if os.path.exists(session_file):
+            with open(session_file, "r", encoding="utf-8") as sf:
+                state = json.load(sf) or {}
+        cookies = [c for c in (state.get("cookies") or []) if c.get("name") != "token"]
+        cookies.append({
+            "name": "token",
+            "value": tok_val,
+            "domain": ".globalapp.ar",
+            "path": "/",
+            "secure": True,
+        })
+        state["cookies"] = cookies
+        state["token_cookie"] = norm
+        state["session_id"] = sid
+        state["login_at"] = now_ts
+        state["last_alive_at"] = now_ts
+        state["saved_at"] = now_ts
+        with open(session_file, "w", encoding="utf-8") as sf:
+            json.dump(state, sf, ensure_ascii=False)
+    except Exception as e:
+        log(f"Aviso: no se pudo actualizar globalapp_session.json: {e}")
+
+
+def _build_globalapp_opener(token_cookie: str = ""):
     cj = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-    opener.addheaders = [
+    headers = [
         ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"),
         ("Origin", "https://er.globalapp.ar"),
         ("Referer", "https://er.globalapp.ar/"),
         ("Accept", "application/json, text/plain, */*")
     ]
+    norm = _normalize_token_cookie(token_cookie)
+    if norm:
+        headers.append(("Cookie", norm))
+    opener.addheaders = headers
+    return opener, cj
+
+
+def login_globalapp(email, password):
+    opener, cj = _build_globalapp_opener()
     login_data = json.dumps({
         "email": email,
         "password": password,
@@ -56,7 +175,17 @@ def login_globalapp(email, password):
         headers={"Content-Type": "application/json"}
     )
     res = json.loads(opener.open(req).read().decode("utf-8"))
-    return opener, res
+    token_cookie = ""
+    for c in cj:
+        if c.name == "token" and c.value:
+            token_cookie = f"token={c.value}"
+            break
+    if not token_cookie and isinstance(res, dict) and res.get("token"):
+        token_cookie = _normalize_token_cookie(res["token"])
+        opener, _ = _build_globalapp_opener(token_cookie)
+    if token_cookie:
+        _save_token_to_local_session(token_cookie)
+    return opener, res, token_cookie
 
 def relevar_cirugias(payload):
     desde = payload.get("desde")
@@ -70,12 +199,6 @@ def relevar_cirugias(payload):
     log(f"Iniciando relevamiento GlobalApp desde {desde} hasta {hasta}...")
     aoter_catalog = load_aoter_catalog()
     log(f"Catálogo oficial AOTER cargado: {len(aoter_catalog)} prácticas activas.")
-
-    try:
-        opener, _ = login_globalapp(email, password)
-        log("Sesión autenticada en GlobalApp con éxito.")
-    except Exception as e:
-        return {"success": False, "error": f"Error autenticando en GlobalApp: {str(e)}"}
 
     iso_start = f"{desde}T03:00:00.000Z"
     dt_end = (datetime.strptime(hasta, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -91,13 +214,69 @@ def relevar_cirugias(payload):
         f"&pageSize=200&page=1"
     )
 
-    try:
-        req_partes = urllib.request.Request(url)
-        partes_data = json.loads(opener.open(req_partes).read().decode("utf-8"))
-        rows = partes_data.get("rows", [])
-        log(f"Partes quirúrgicos recuperados en GlobalApp: {len(rows)}")
-    except Exception as e:
-        return {"success": False, "error": f"Error consultando partes quirúrgicos: {str(e)}"}
+    opener = None
+    partes_data = None
+    fresh_session_token = ""
+    used_token = ""
+    session_outcome = "reused"
+    expired_token_sid = ""
+
+    # 1. Reutilizar cookie de sesión guardada (local o cloud_session) antes de intentar /login-user
+    for cand_tok in _load_candidate_tokens(payload):
+        try:
+            cand_opener, _ = _build_globalapp_opener(cand_tok)
+            req_partes = urllib.request.Request(url)
+            partes_data = json.loads(cand_opener.open(req_partes).read().decode("utf-8"))
+            opener = cand_opener
+            used_token = cand_tok
+            session_outcome = "reused"
+            log("Sesión de GlobalApp reutilizada sin requerir nuevo login.")
+            break
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 403):
+                expired_token_sid = _session_fingerprint(cand_tok)
+                log(f"Cookie guardada rechazada ({he.code}); buscando alternativa...")
+                continue
+            return {"success": False, "error": f"Error consultando partes quirúrgicos ({he.code}): {he.reason}"}
+        except Exception as e:
+            return {"success": False, "error": f"Error consultando partes quirúrgicos: {str(e)}"}
+
+    # 2. Fallback a login API solo si no hubo sesión previa válida
+    if opener is None:
+        try:
+            opener, _, fresh_session_token = login_globalapp(email, password)
+            used_token = fresh_session_token
+            session_outcome = "login_auto"
+            log("Sesión autenticada en GlobalApp con éxito.")
+            req_partes = urllib.request.Request(url)
+            partes_data = json.loads(opener.open(req_partes).read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="ignore")[:240]
+            except Exception:
+                pass
+            return {
+                "success": False,
+                "auth_required": True,
+                "sessionTelemetry": {
+                    "outcome": "challenge_required",
+                    "hadChallenge": True,
+                    "previousSessionId": expired_token_sid or None,
+                    "hostName": socket.gethostname(),
+                    "detail": f"HTTP {he.code} {err_body}".strip()[:240],
+                },
+                "error": (
+                    f"GlobalApp rechazó el login automático ({he.code}). "
+                    f"Completá el inicio de sesión manualmente desde el botón 'GlobalApp: Iniciar sesión' o en Configuración > Puente GlobalApp y volvé a relevar."
+                    + (f" [{err_body}]" if err_body else "")
+                )
+            }
+        except Exception as e:
+            return {"success": False, "error": f"Error autenticando/consultando GlobalApp: {str(e)}"}
+
+    rows = (partes_data or {}).get("rows", [])
+    log(f"Partes quirúrgicos recuperados en GlobalApp: {len(rows)}")
 
     # Médicos traumatólogos informados desde el Panel de Cirugías (quirofano.doctors)
     trauma_doctors = payload.get("trauma_doctors") or []
@@ -543,7 +722,21 @@ def relevar_cirugias(payload):
         })
 
     log(f"Relevamiento completado con éxito: {len(partes_procesados)} cirugías procesadas.")
-    return {"success": True, "partes": partes_procesados}
+    out = {
+        "success": True,
+        "partes": partes_procesados,
+        "sessionTelemetry": {
+            "sessionId": _session_fingerprint(used_token),
+            "outcome": session_outcome,
+            "hadChallenge": False,
+            "previousSessionId": expired_token_sid or None,
+            "hostName": socket.gethostname(),
+            **_decode_jwt_meta(used_token),
+        },
+    }
+    if fresh_session_token:
+        out["session_token"] = fresh_session_token
+    return out
 
 def transfer_aoter(payload):
     from playwright.sync_api import sync_playwright

@@ -1425,6 +1425,7 @@ ipcMain.handle('write-file-base64', async (event, filePath, base64Data) => {
 
 // --- GLOBALAPP SCRAPER HANDLER ---
 let activeGlobalappProcess = null;
+let globalappRunChain = Promise.resolve();
 
 function getGlobalappCredentials() {
     return {
@@ -1433,8 +1434,21 @@ function getGlobalappCredentials() {
     };
 }
 
-ipcMain.handle('run-globalapp-scraper', async (event, payload) => {
-    await ensurePythonDependencies(event);
+function stopActiveGlobalappProcess() {
+    if (activeGlobalappProcess) {
+        try {
+            activeGlobalappProcess.kill();
+        } catch (e) {}
+        activeGlobalappProcess = null;
+    }
+}
+
+ipcMain.handle('stop-globalapp-scraper', () => {
+    stopActiveGlobalappProcess();
+    return { success: true };
+});
+
+function executeGlobalappScraperOnce(event, payload) {
     return new Promise((resolve) => {
         try {
             let scriptPath = path.join(__dirname, 'globalapp_scraper.py');
@@ -1479,7 +1493,16 @@ ipcMain.handle('run-globalapp-scraper', async (event, payload) => {
                 stdoutAcc += text;
                 text.split('\n').forEach(line => {
                     const clean = line.trim();
-                    if (clean && !clean.startsWith('===GLOBALAPP_RESULT')) {
+                    if (!clean) return;
+                    if (clean === '===GLOBALAPP_AUTH_REQUIRED===') {
+                        event.sender.send('globalapp-auth-state', { status: 'auth_required' });
+                        return;
+                    }
+                    if (clean === '===GLOBALAPP_AUTH_OK===') {
+                        event.sender.send('globalapp-auth-state', { status: 'ok' });
+                        return;
+                    }
+                    if (!clean.startsWith('===GLOBALAPP_RESULT')) {
                         console.log(clean);
                         event.sender.send('globalapp-log', clean);
                     }
@@ -1499,7 +1522,9 @@ ipcMain.handle('run-globalapp-scraper', async (event, payload) => {
             });
 
             proc.on('close', (code) => {
-                activeGlobalappProcess = null;
+                if (activeGlobalappProcess === proc) {
+                    activeGlobalappProcess = null;
+                }
                 try {
                     if (fs.existsSync(payloadFile)) fs.unlinkSync(payloadFile);
                 } catch (e) {}
@@ -1524,7 +1549,9 @@ ipcMain.handle('run-globalapp-scraper', async (event, payload) => {
             });
 
             proc.on('error', (err) => {
-                activeGlobalappProcess = null;
+                if (activeGlobalappProcess === proc) {
+                    activeGlobalappProcess = null;
+                }
                 try {
                     if (fs.existsSync(payloadFile)) fs.unlinkSync(payloadFile);
                 } catch (e) {}
@@ -1534,6 +1561,17 @@ ipcMain.handle('run-globalapp-scraper', async (event, payload) => {
             resolve({ success: false, error: err.message });
         }
     });
+}
+
+ipcMain.handle('run-globalapp-scraper', async (event, payload) => {
+    await ensurePythonDependencies(event);
+    if (payload?.action === 'login') {
+        stopActiveGlobalappProcess();
+    }
+    const runTask = () => executeGlobalappScraperOnce(event, payload);
+    const nextRun = globalappRunChain.then(runTask, runTask);
+    globalappRunChain = nextRun.catch(() => {});
+    return nextRun;
 });
 
 // --- TRÍPTICOS SCRAPER & SYNC ENGINE HANDLERS ---

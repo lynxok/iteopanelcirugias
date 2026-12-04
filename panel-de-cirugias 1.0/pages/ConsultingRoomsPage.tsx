@@ -75,6 +75,10 @@ export const ConsultingRoomsPage: React.FC = () => {
   const [selectedSector, setSelectedSector] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [selectedProfessionalId, setSelectedProfessionalId] = useState<string | null>(null);
+  const [isMobile, setIsMobile] = useState<boolean>(() => (typeof window !== 'undefined' ? window.innerWidth < 768 : false));
+  const [mobileScheduleLayout, setMobileScheduleLayout] = useState<'agenda' | 'grid'>('agenda');
+  const [mobileSelectedRoomId, setMobileSelectedRoomId] = useState<string>('all');
+  const [mobileShowProfDetail, setMobileShowProfDetail] = useState<boolean>(false);
 
   // Estados de Calendario con Fechas Reales
   const [currentCalendarDate, setCurrentCalendarDate] = useState<Date>(new Date());
@@ -173,6 +177,12 @@ export const ConsultingRoomsPage: React.FC = () => {
     fetchData();
   }, []);
 
+  useEffect(() => {
+    const handleResize = () => setIsMobile(window.innerWidth < 768);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
   // Notificaciones temporales
   const showFeedback = (text: string, type: 'success' | 'error' = 'success') => {
     setFeedbackMsg({ type, text });
@@ -193,6 +203,12 @@ export const ConsultingRoomsPage: React.FC = () => {
       return true;
     });
   }, [rooms, selectedSector]);
+
+  useEffect(() => {
+    if (mobileSelectedRoomId !== 'all' && !filteredRooms.some(r => r.id === mobileSelectedRoomId)) {
+      setMobileSelectedRoomId('all');
+    }
+  }, [filteredRooms, mobileSelectedRoomId]);
 
   // Mapeo rápido de horarios activos por consultorio y día
   const daySchedules = useMemo(() => {
@@ -576,17 +592,21 @@ export const ConsultingRoomsPage: React.FC = () => {
   };
 
   // Manejadores de creación/edición de asignaciones
-  const handleOpenNewSchedule = (roomId?: string, timeSlot?: string) => {
+  const handleOpenNewSchedule = (roomId?: string, timeSlot?: string, dayOfWeekOverride?: number) => {
     let nextHour = '08:00';
     if (timeSlot) {
       const min = timeToMinutes(timeSlot);
       const nextMin = min + 60;
       nextHour = `${String(Math.floor(nextMin / 60)).padStart(2, '0')}:${String(nextMin % 60).padStart(2, '0')}`;
     }
+    const targetDay =
+      dayOfWeekOverride && dayOfWeekOverride >= 1 && dayOfWeekOverride <= 5
+        ? dayOfWeekOverride
+        : selectedDay;
     setEditingSchedule({
       consulting_room_id: roomId || filteredRooms[0]?.id || '',
       professional_id: professionals[0]?.id || '',
-      day_of_week: selectedDay,
+      day_of_week: targetDay,
       start_time: timeSlot ? `${timeSlot}:00` : '08:00:00',
       end_time: `${nextHour}:00`,
       active: true,
@@ -1062,37 +1082,600 @@ export const ConsultingRoomsPage: React.FC = () => {
     setCurrentCalendarDate(cur);
   };
 
+  // Calcula huecos libres (>= 30 min) entre 07:00 y 21:00 para un consultorio en vista móvil
+  const getRoomFreeIntervals = (roomScheds: ConsultingSchedule[]) => {
+    const dayStart = 7 * 60;
+    const dayEnd = 21 * 60;
+    const sorted = [...roomScheds].sort((a, b) => timeToMinutes(a.start_time) - timeToMinutes(b.start_time));
+    const gaps: { startMin: number; endMin: number; startStr: string; endStr: string }[] = [];
+    let cursor = dayStart;
+
+    sorted.forEach(s => {
+      const sStart = Math.max(dayStart, timeToMinutes(s.start_time));
+      const sEnd = Math.min(dayEnd, timeToMinutes(s.end_time));
+      if (sStart - cursor >= 30) {
+        gaps.push({
+          startMin: cursor,
+          endMin: sStart,
+          startStr: `${String(Math.floor(cursor / 60)).padStart(2, '0')}:${String(cursor % 60).padStart(2, '0')}`,
+          endStr: `${String(Math.floor(sStart / 60)).padStart(2, '0')}:${String(sStart % 60).padStart(2, '0')}`
+        });
+      }
+      if (sEnd > cursor) cursor = sEnd;
+    });
+
+    if (dayEnd - cursor >= 30) {
+      gaps.push({
+        startMin: cursor,
+        endMin: dayEnd,
+        startStr: `${String(Math.floor(cursor / 60)).padStart(2, '0')}:${String(cursor % 60).padStart(2, '0')}`,
+        endStr: '21:00'
+      });
+    }
+    return gaps;
+  };
+
+  const renderSectorSearchFilters = (placeholder: string) => (
+    <div className="flex items-center gap-2 w-full lg:w-auto">
+      <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 sm:py-1 text-xs flex-1 sm:flex-initial min-w-0">
+        <span className="material-symbols-outlined text-slate-400 text-base shrink-0">domain</span>
+        <select
+          value={selectedSector}
+          onChange={e => setSelectedSector(e.target.value)}
+          className="bg-transparent text-slate-700 font-medium focus:outline-none cursor-pointer w-full min-w-0 truncate"
+        >
+          <option value="all">Todos los sectores</option>
+          {sectors.filter(s => s !== 'all').map(s => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+      </div>
+
+      <div className="relative flex-1 sm:flex-initial min-w-0">
+        <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-base">search</span>
+        <input
+          type="text"
+          placeholder={placeholder}
+          value={searchTerm}
+          onChange={e => setSearchTerm(e.target.value)}
+          className="pl-8 pr-3 py-1.5 sm:py-1 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-blue-500 w-full sm:w-48 text-slate-800 min-w-0"
+        />
+      </div>
+    </div>
+  );
+
+  // Vista móvil compartida (Agenda por Consultorio) para Calendario Diario y Grilla Semanal
+  const renderMobileScheduleView = ({
+    mode,
+    baseSchedules,
+    dayExceptions = [],
+    dayOfWeekForNew
+  }: {
+    mode: 'calendar' | 'grid';
+    baseSchedules: ConsultingSchedule[];
+    dayExceptions?: ConsultingCalendarException[];
+    dayOfWeekForNew?: number;
+  }) => {
+    const visibleRooms = mobileSelectedRoomId === 'all'
+      ? filteredRooms
+      : filteredRooms.filter(r => r.id === mobileSelectedRoomId);
+
+    const normalizedSearch = searchTerm.trim().toLowerCase();
+
+    return (
+      <div className="md:hidden flex flex-col">
+        {/* Selector de consultorios horizontal */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar px-3 py-2.5 bg-slate-50/80 border-b border-slate-200">
+          <button
+            onClick={() => setMobileSelectedRoomId('all')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all border ${
+              mobileSelectedRoomId === 'all'
+                ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Todos ({filteredRooms.length})
+          </button>
+          {filteredRooms.map(room => {
+            const count = baseSchedules.filter(s => s.consulting_room_id === room.id).length;
+            const isBlocked = mode === 'calendar' && dayExceptions.some(
+              ex => ex.exception_type === 'bloqueo_consultorio' && ex.consulting_room_id === room.id
+            );
+            const isActive = mobileSelectedRoomId === room.id;
+
+            return (
+              <button
+                key={room.id}
+                onClick={() => setMobileSelectedRoomId(room.id)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-all border ${
+                  isActive
+                    ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <span
+                  style={{ backgroundColor: isActive ? '#ffffff' : (room.color || '#3B82F6') }}
+                  className="w-2 h-2 rounded-full shrink-0"
+                />
+                <span>{room.name}</span>
+                <span className={`text-[10px] px-1.5 rounded-full font-bold ${
+                  isBlocked
+                    ? 'bg-rose-100 text-rose-700'
+                    : isActive
+                    ? 'bg-white/20 text-white'
+                    : 'bg-slate-100 text-slate-500'
+                }`}>
+                  {isBlocked ? 'Bloq' : count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Lista de tarjetas por consultorio */}
+        <div className="p-3 space-y-4">
+          {visibleRooms.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-400">
+              No hay consultorios disponibles en el sector seleccionado.
+            </div>
+          ) : (
+            (() => {
+              let renderedRooms = 0;
+              const nodes = visibleRooms.map(room => {
+                const roomBlocked = mode === 'calendar'
+                  ? dayExceptions.find(ex => ex.exception_type === 'bloqueo_consultorio' && ex.consulting_room_id === room.id)
+                  : undefined;
+
+                const rawScheds = baseSchedules
+                  .filter(s => s.consulting_room_id === room.id)
+                  .sort((a, b) => timeToMinutes(a.start_time) - timeToMinutes(b.start_time));
+
+                const matchingScheds = normalizedSearch
+                  ? rawScheds.filter(sched => {
+                      const prof = sched.consulting_professionals;
+                      const activeException = mode === 'calendar'
+                        ? dayExceptions.find(ex => {
+                            if (ex.professional_id !== sched.professional_id) return false;
+                            if (ex.consulting_room_id && ex.consulting_room_id !== room.id) return false;
+                            return true;
+                          })
+                        : undefined;
+                      const sub = activeException?.substitute_professionals;
+                      return (
+                        (prof?.full_name || '').toLowerCase().includes(normalizedSearch) ||
+                        (sub?.full_name || '').toLowerCase().includes(normalizedSearch) ||
+                        (prof?.specialty || '').toLowerCase().includes(normalizedSearch) ||
+                        room.name.toLowerCase().includes(normalizedSearch)
+                      );
+                    })
+                  : rawScheds;
+
+                if (normalizedSearch && mobileSelectedRoomId === 'all' && matchingScheds.length === 0) {
+                  return null;
+                }
+
+                renderedRooms++;
+                let occMin = 0;
+                rawScheds.forEach(s => {
+                  occMin += Math.max(0, timeToMinutes(s.end_time) - timeToMinutes(s.start_time));
+                });
+                const occPct = Math.round((occMin / (14 * 60)) * 100);
+                const freeGaps = mobileSelectedRoomId !== 'all' && !roomBlocked ? getRoomFreeIntervals(rawScheds) : [];
+
+                return (
+                  <div key={room.id} className="bg-slate-50/70 rounded-xl border border-slate-200/80 overflow-hidden">
+                    {/* Cabecera del consultorio */}
+                    <div className="px-3.5 py-2.5 bg-white border-b border-slate-200/70 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            style={{ backgroundColor: room.color || '#3B82F6' }}
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                          />
+                          <span className="text-sm font-bold text-slate-900">{room.name}</span>
+                          <span className="text-[11px] text-slate-400">{room.sector}</span>
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                            occPct >= 70
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : occPct > 0
+                              ? 'bg-blue-100 text-blue-700'
+                              : 'bg-slate-100 text-slate-500'
+                          }`}>
+                            {occPct}%
+                          </span>
+                        </div>
+                        {room.equipment && room.equipment.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1.5">
+                            {room.equipment.map((eq, i) => (
+                              <span
+                                key={i}
+                                className="text-[10px] bg-blue-50 text-blue-700 px-1.5 py-0.5 rounded font-medium border border-blue-100"
+                              >
+                                {eq}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {canEdit && !roomBlocked && (
+                        <button
+                          onClick={() => handleOpenNewSchedule(room.id, undefined, dayOfWeekForNew)}
+                          className="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-xs font-bold flex items-center gap-1 shrink-0 active:scale-95 transition-all"
+                        >
+                          <span className="material-symbols-outlined text-sm">add</span>
+                          Asignar
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Contenido del consultorio */}
+                    <div className="p-2.5 space-y-2">
+                      {roomBlocked ? (
+                        <div className="p-4 rounded-xl bg-slate-100 border border-slate-200 flex items-center gap-3 text-slate-600">
+                          <span className="material-symbols-outlined text-2xl text-slate-400 shrink-0">handyman</span>
+                          <div>
+                            <p className="text-xs font-bold text-slate-700">Consultorio Inhabilitado</p>
+                            <p className="text-[11px] text-slate-500">{roomBlocked.reason || 'Mantenimiento / Refacciones'}</p>
+                          </div>
+                        </div>
+                      ) : matchingScheds.length === 0 ? (
+                        <div className="py-5 text-center text-xs text-slate-400 italic bg-white/60 rounded-xl border border-dashed border-slate-200">
+                          Sin turnos asignados
+                        </div>
+                      ) : (
+                        matchingScheds.map(sched => {
+                          const startMin = timeToMinutes(sched.start_time);
+                          const endMin = timeToMinutes(sched.end_time);
+                          const durationHrs = Math.round(((endMin - startMin) / 60) * 10) / 10;
+                          const prof = sched.consulting_professionals;
+
+                          const activeException = mode === 'calendar'
+                            ? dayExceptions.find(ex => {
+                                if (ex.professional_id !== sched.professional_id) return false;
+                                if (ex.consulting_room_id && ex.consulting_room_id !== room.id) return false;
+                                return true;
+                              })
+                            : undefined;
+
+                          const isVacation = activeException?.exception_type === 'vacaciones';
+                          const isLicence = activeException?.exception_type === 'licencia';
+                          const isReplaced = activeException?.exception_type === 'reemplazo';
+                          const substituteProf = activeException?.substitute_professionals;
+                          const color = isReplaced && substituteProf
+                            ? (substituteProf.color || '#10B981')
+                            : (prof?.color || '#3B82F6');
+
+                          return (
+                            <div
+                              key={sched.id}
+                              onClick={() => {
+                                if (!canEdit) return;
+                                if (mode === 'calendar') {
+                                  if (activeException) {
+                                    setEditingException({ ...activeException });
+                                  } else {
+                                    setEditingException({
+                                      exception_type: 'vacaciones',
+                                      start_date: selectedCalendarDateStr,
+                                      end_date: selectedCalendarDateStr,
+                                      professional_id: sched.professional_id,
+                                      consulting_room_id: room.id,
+                                      active: true,
+                                      reason: ''
+                                    });
+                                  }
+                                  setIsExceptionModalOpen(true);
+                                } else {
+                                  handleEditSchedule(sched);
+                                }
+                              }}
+                              style={{ borderLeftColor: color }}
+                              className={`bg-white rounded-xl border border-slate-200 border-l-4 p-3 flex items-center justify-between gap-3 shadow-2xs transition-all ${
+                                canEdit ? 'active:scale-[0.99] cursor-pointer' : ''
+                              } ${isVacation || isLicence ? 'bg-slate-50 opacity-85' : ''}`}
+                            >
+                              {/* Bloque Horario */}
+                              <div className="shrink-0 w-14 text-center bg-slate-50 border border-slate-200/70 rounded-lg py-1.5 px-1">
+                                <p className="text-xs font-black text-slate-800 leading-tight">{formatTime(sched.start_time)}</p>
+                                <p className="text-[10px] font-semibold text-slate-400 leading-tight">{formatTime(sched.end_time)}</p>
+                                <p className="text-[9px] font-bold text-blue-600 mt-0.5">{durationHrs}h</p>
+                              </div>
+
+                              {/* Info Profesional */}
+                              <div className="flex-1 min-w-0">
+                                {isVacation && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded mb-1">
+                                    <span className="material-symbols-outlined text-[11px]">beach_access</span>
+                                    VACACIONES
+                                  </span>
+                                )}
+                                {isLicence && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-700 bg-rose-100 px-1.5 py-0.5 rounded mb-1">
+                                    <span className="material-symbols-outlined text-[11px]">local_hospital</span>
+                                    LICENCIA
+                                  </span>
+                                )}
+                                {isReplaced && substituteProf && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded mb-1">
+                                    <span className="material-symbols-outlined text-[11px]">person_pin</span>
+                                    REEMPLAZO
+                                  </span>
+                                )}
+
+                                {isReplaced && substituteProf ? (
+                                  <>
+                                    <p className="text-xs font-bold text-emerald-950 truncate">{substituteProf.full_name}</p>
+                                    <p className="text-[11px] text-slate-500 truncate">
+                                      Suple a: <span className="line-through">{prof?.full_name}</span>
+                                    </p>
+                                  </>
+                                ) : (
+                                  <>
+                                    <p className={`text-xs font-bold truncate ${
+                                      isVacation || isLicence ? 'line-through text-slate-400' : 'text-slate-900'
+                                    }`}>
+                                      {prof?.full_name || 'Profesional'}
+                                    </p>
+                                    <p className="text-[11px] text-slate-500 truncate">{prof?.specialty || 'General'}</p>
+                                  </>
+                                )}
+
+                                {activeException?.reason && (
+                                  <p className="text-[11px] text-slate-500 italic mt-0.5 truncate">"{activeException.reason}"</p>
+                                )}
+                                {mode === 'grid' && sched.notes && (
+                                  <p className="text-[11px] text-slate-400 italic mt-0.5 truncate">{sched.notes}</p>
+                                )}
+                              </div>
+
+                              {/* Acciones táctiles */}
+                              {canEdit && (
+                                <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
+                                  {mode === 'calendar' ? (
+                                    <button
+                                      onClick={() => {
+                                        if (activeException) {
+                                          setEditingException({ ...activeException });
+                                        } else {
+                                          setEditingException({
+                                            exception_type: 'vacaciones',
+                                            start_date: selectedCalendarDateStr,
+                                            end_date: selectedCalendarDateStr,
+                                            professional_id: sched.professional_id,
+                                            consulting_room_id: room.id,
+                                            active: true,
+                                            reason: ''
+                                          });
+                                        }
+                                        setIsExceptionModalOpen(true);
+                                      }}
+                                      className="p-2 text-amber-600 bg-amber-50 hover:bg-amber-100 rounded-lg"
+                                      title="Registrar o editar novedad"
+                                    >
+                                      <span className="material-symbols-outlined text-base">edit_calendar</span>
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        onClick={() => handleEditSchedule(sched)}
+                                        className="p-2 text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg"
+                                        title="Editar horario"
+                                      >
+                                        <span className="material-symbols-outlined text-base">edit</span>
+                                      </button>
+                                      <button
+                                        onClick={() => handleDeleteSchedule(sched.id)}
+                                        className="p-2 text-rose-600 bg-rose-50 hover:bg-rose-100 rounded-lg"
+                                        title="Eliminar horario"
+                                      >
+                                        <span className="material-symbols-outlined text-base">delete</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+
+                      {/* Franjas libres disponibles al seleccionar un consultorio específico */}
+                      {freeGaps.length > 0 && canEdit && (
+                        <div className="pt-2 border-t border-slate-200/60">
+                          <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                            Horarios libres para asignar
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {freeGaps.map((gap, idx) => (
+                              <button
+                                key={idx}
+                                onClick={() => handleOpenNewSchedule(room.id, gap.startStr, dayOfWeekForNew)}
+                                className="px-2.5 py-1.5 bg-white hover:bg-blue-50 border border-dashed border-blue-300 text-blue-700 rounded-lg text-[11px] font-semibold flex items-center gap-1 active:scale-95 transition-all"
+                              >
+                                <span className="material-symbols-outlined text-xs">add</span>
+                                {gap.startStr} - {gap.endStr}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              });
+
+              if (renderedRooms === 0) {
+                return (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    No se encontraron turnos para "{searchTerm}".
+                  </div>
+                );
+              }
+              return nodes;
+            })()
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  // Calcula ocupación y novedades para una fecha YYYY-MM-DD (reutilizado en grilla mensual y resumen móvil)
+  const computeDateDayStats = (dateStr: string) => {
+    const parts = dateStr.split('-');
+    const year = parseInt(parts[0], 10);
+    const month = parseInt(parts[1], 10) - 1;
+    const day = parseInt(parts[2], 10);
+    const dayDate = new Date(year, month, day);
+    const dayOfWeek = dayDate.getDay(); // 0: Dom, 1: Lun, ..., 6: Sáb
+    const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
+
+    const hol = holidays.find(h => h.date === dateStr);
+    const dayExceptions = calendarExceptions.filter(ex => ex.start_date <= dateStr && ex.end_date >= dateStr);
+
+    let occupiedRoomsCount = 0;
+    let totalDayHours = 0;
+    let dayOccupancyPercent = 0;
+
+    if (!isWeekend && !hol) {
+      const baseDaySchedules = schedules.filter(s => s.day_of_week === dayOfWeek);
+      const absentProfIds = new Set(
+        dayExceptions
+          .filter(ex => ex.exception_type === 'vacaciones' || ex.exception_type === 'ausencia')
+          .map(ex => ex.professional_id)
+      );
+      const activeConsultingRooms = new Set<string>();
+      let totalMinutes = 0;
+
+      baseDaySchedules.forEach(s => {
+        if (!absentProfIds.has(s.professional_id)) {
+          activeConsultingRooms.add(s.consulting_room_id);
+          totalMinutes += Math.max(0, timeToMinutes(s.end_time) - timeToMinutes(s.start_time));
+        }
+      });
+
+      dayExceptions.forEach(ex => {
+        if (ex.exception_type === 'reemplazo' && ex.consulting_room_id) {
+          activeConsultingRooms.add(ex.consulting_room_id);
+          if (ex.start_time && ex.end_time) {
+            totalMinutes += Math.max(0, timeToMinutes(ex.end_time) - timeToMinutes(ex.start_time));
+          }
+        }
+      });
+
+      occupiedRoomsCount = activeConsultingRooms.size;
+      totalDayHours = Math.round((totalMinutes / 60) * 10) / 10;
+      const activeRoomsTotal = rooms.filter(r => r.active).length;
+      const totalAvailableHours = activeRoomsTotal * 14;
+      dayOccupancyPercent = totalAvailableHours > 0
+        ? Math.min(100, Math.round((totalDayHours / totalAvailableHours) * 100))
+        : 0;
+    }
+
+    return {
+      dayDate,
+      dayOfWeek,
+      isWeekend,
+      hol,
+      dayExceptions,
+      occupiedRoomsCount,
+      totalDayHours,
+      dayOccupancyPercent
+    };
+  };
+
+  const renderReorganizeBanner = (hintText: React.ReactNode) => (
+    <div className="bg-amber-500 text-white px-3 sm:px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs animate-in fade-in duration-200">
+      <div className="flex items-start sm:items-center gap-2 text-xs font-semibold">
+        <span className="material-symbols-outlined text-lg animate-bounce shrink-0">drag_indicator</span>
+        <span>
+          <strong>Modo Reorganización:</strong> {hintText}
+        </span>
+      </div>
+      <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+        <button
+          onClick={handleCancelReorganize}
+          className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm transition-colors flex items-center gap-1"
+          title="Descartar todos los movimientos y volver al estado original"
+        >
+          <span className="material-symbols-outlined text-sm">undo</span>
+          Cancelar
+        </button>
+        <button
+          onClick={handleFinalizeReorganize}
+          className="bg-white hover:bg-green-50 text-green-800 text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm transition-colors flex items-center gap-1"
+          title="Guardar todos los cambios en la base de datos"
+        >
+          <span className="material-symbols-outlined text-sm">save</span>
+          Guardar Cambios
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderMobileScheduleToggle = (turnCount: number) => (
+    <div className="md:hidden flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border-b border-slate-200">
+      <div className="flex bg-white p-0.5 rounded-lg border border-slate-200 shadow-2xs">
+        <button
+          onClick={() => setMobileScheduleLayout('agenda')}
+          className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold transition-all ${
+            mobileScheduleLayout === 'agenda'
+              ? 'bg-blue-600 text-white shadow-2xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <span className="material-symbols-outlined text-xs">view_agenda</span>
+          Agenda
+        </button>
+        <button
+          onClick={() => setMobileScheduleLayout('grid')}
+          className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold transition-all ${
+            mobileScheduleLayout === 'grid'
+              ? 'bg-blue-600 text-white shadow-2xs'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <span className="material-symbols-outlined text-xs">grid_view</span>
+          Grilla
+        </button>
+      </div>
+      <span className="text-[11px] font-semibold text-slate-500">
+        {turnCount} turnos · {filteredRooms.length} cons.
+      </span>
+    </div>
+  );
+
   return (
-    <div className="flex-1 flex flex-col h-full bg-slate-50/50 overflow-hidden text-slate-800">
+    <div className="flex-1 flex flex-col min-w-0 w-full min-h-full md:h-full bg-slate-50/50 md:overflow-hidden text-slate-800">
       {/* Toast Feedback */}
       {feedbackMsg && (
         <div
-          className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-center gap-2 animate-fadeIn ${
+          className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-center gap-2 animate-fadeIn max-w-[calc(100vw-2rem)] ${
             feedbackMsg.type === 'success'
               ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
               : 'bg-rose-50 text-rose-800 border-rose-200'
           }`}
         >
-          <span className="material-symbols-outlined text-lg">
+          <span className="material-symbols-outlined text-lg shrink-0">
             {feedbackMsg.type === 'success' ? 'check_circle' : 'error'}
           </span>
-          {feedbackMsg.text}
+          <span>{feedbackMsg.text}</span>
         </div>
       )}
 
       {/* Header Principal */}
-      <div className="bg-white border-b border-slate-200/80 px-6 py-4 flex-shrink-0">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
+      <div className="bg-white border-b border-slate-200/80 px-3 py-3 sm:px-6 sm:py-4 flex-shrink-0">
+        <div className="flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-2.5 sm:gap-3">
+          <div className="min-w-0">
             <div className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white shadow-md shadow-blue-500/20">
-                <span className="material-symbols-outlined text-2xl">meeting_room</span>
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white shadow-md shadow-blue-500/20 shrink-0">
+                <span className="material-symbols-outlined text-lg sm:text-2xl">meeting_room</span>
               </div>
-              <div>
-                <h1 className="text-xl font-bold text-slate-900 tracking-tight">
+              <div className="min-w-0">
+                <h1 className="text-base sm:text-xl font-bold text-slate-900 tracking-tight truncate">
                   Ocupación de Consultorios
                 </h1>
-                <p className="text-xs text-slate-500">
+                <p className="hidden sm:block text-xs text-slate-500">
                   Planificación semanal, asignación de profesionales y control de capacidad
                 </p>
               </div>
@@ -1100,159 +1683,172 @@ export const ConsultingRoomsPage: React.FC = () => {
           </div>
 
           {/* Selector de Modos de Vista y Botón Acción */}
-          <div className="flex items-center gap-3 flex-wrap">
-            <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200/60">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 sm:gap-2.5 min-w-0 w-full 2xl:w-auto">
+            <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200/60 overflow-x-auto no-scrollbar max-w-full w-full sm:w-auto gap-0.5">
               <button
                 onClick={() => setViewMode('calendar')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                   viewMode === 'calendar'
                     ? 'bg-white text-blue-600 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <span className="material-symbols-outlined text-base">calendar_month</span>
-                Calendario Fechas
+                <span className="material-symbols-outlined text-sm sm:text-base">calendar_month</span>
+                <span className="sm:hidden">Calendario</span>
+                <span className="hidden sm:inline">Calendario Fechas</span>
               </button>
               <button
                 onClick={() => setViewMode('grid')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                   viewMode === 'grid'
                     ? 'bg-white text-blue-600 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <span className="material-symbols-outlined text-base">calendar_view_week</span>
-                Grilla Base Semanal
+                <span className="material-symbols-outlined text-sm sm:text-base">calendar_view_week</span>
+                <span className="sm:hidden">Grilla Semanal</span>
+                <span className="hidden sm:inline">Grilla Base Semanal</span>
               </button>
               <button
-                onClick={() => setViewMode('professionals')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                onClick={() => {
+                  setViewMode('professionals');
+                  setMobileShowProfDetail(false);
+                }}
+                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                   viewMode === 'professionals'
                     ? 'bg-white text-blue-600 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <span className="material-symbols-outlined text-base">person</span>
-                Por Profesional
+                <span className="material-symbols-outlined text-sm sm:text-base">person</span>
+                <span className="sm:hidden">Profesionales</span>
+                <span className="hidden sm:inline">Por Profesional</span>
               </button>
               <button
                 onClick={() => setViewMode('analytics')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                   viewMode === 'analytics'
                     ? 'bg-white text-blue-600 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <span className="material-symbols-outlined text-base">bar_chart</span>
+                <span className="material-symbols-outlined text-sm sm:text-base">bar_chart</span>
                 Ocupación
               </button>
               {canEdit && (
                 <button
                   onClick={() => setViewMode('management')}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                  className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                     viewMode === 'management'
                       ? 'bg-white text-blue-600 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <span className="material-symbols-outlined text-base">tune</span>
+                  <span className="material-symbols-outlined text-sm sm:text-base">tune</span>
                   Gestión
                 </button>
               )}
               {isExecutive && (
                 <button
                   onClick={() => setViewMode('financial')}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                  className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                     viewMode === 'financial'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50/50'
                   }`}
                   title="Acceso exclusivo Super Admin y Dirección"
                 >
-                  <span className="material-symbols-outlined text-base">payments</span>
-                  Tarifas y Finanzas
+                  <span className="material-symbols-outlined text-sm sm:text-base">payments</span>
+                  <span className="sm:hidden">Finanzas</span>
+                  <span className="hidden sm:inline">Tarifas y Finanzas</span>
                 </button>
               )}
             </div>
 
-            {/* Botón Buscador Inteligente de Turnos Libres */}
-            <button
-              onClick={() => {
-                if (professionals.length > 0 && !finderSelectedProfId) {
-                  setFinderSelectedProfId(professionals[0].id);
-                }
-                setIsFreeSlotFinderOpen(true);
-              }}
-              className="flex items-center gap-2 px-3.5 py-2 bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 active:scale-95 text-white rounded-xl text-xs font-bold shadow-sm shadow-indigo-600/20 transition-all cursor-pointer"
-              title="Consultar disponibilidad y huecos libres en consultorios"
-            >
-              <span className="material-symbols-outlined text-base">search_check</span>
-              Buscar Turnos Libres
-            </button>
-
-            {canEdit && viewMode === 'calendar' && (
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              {/* Botón Buscador Inteligente de Turnos Libres */}
               <button
                 onClick={() => {
-                  setEditingException({
-                    exception_type: 'vacaciones',
-                    start_date: selectedCalendarDateStr,
-                    end_date: selectedCalendarDateStr,
-                    professional_id: professionals[0]?.id || '',
-                    active: true,
-                    reason: ''
-                  });
-                  setIsExceptionModalOpen(true);
-                }}
-                className="flex items-center gap-2 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white rounded-xl text-xs font-semibold shadow-sm shadow-amber-600/20 transition-all"
-              >
-                <span className="material-symbols-outlined text-base">beach_access</span>
-                Registrar Novedad / Vacación
-              </button>
-            )}
-
-            {canEdit && (viewMode === 'grid' || (viewMode === 'calendar' && calendarSubView === 'day')) && (
-              <button
-                onClick={() => {
-                  if (isReorganizeMode) {
-                    // Ya está activo — no hace nada, los botones del banner manejan guardar/cancelar
-                    return;
+                  if (professionals.length > 0 && !finderSelectedProfId) {
+                    setFinderSelectedProfId(professionals[0].id);
                   }
-                  // Activar: guardar snapshot antes de cualquier movimiento
-                  reorganizeSnapshotRef.current = schedules.map(s => ({ ...s }));
-                  setIsReorganizeMode(true);
-                  showFeedback('Modo Reorganización activado — arrastrá los turnos. Confirmá o cancelá con los botones del banner.', 'success');
+                  setIsFreeSlotFinderOpen(true);
                 }}
-                className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all shadow-sm ${
-                  isReorganizeMode
-                    ? 'bg-amber-500 text-white shadow-amber-500/30 ring-2 ring-amber-300 cursor-default'
-                    : 'bg-white hover:bg-slate-50 text-slate-700 border border-slate-200'
-                }`}
-                title={isReorganizeMode ? 'Usar los botones del banner para guardar o cancelar' : 'Activar modo de arrastre para mover turnos entre horarios, consultorios o días'}
+                className="flex-1 sm:flex-initial justify-center flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-2 bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 active:scale-95 text-white rounded-xl text-[11px] sm:text-xs font-bold shadow-sm shadow-indigo-600/20 transition-all cursor-pointer whitespace-nowrap"
+                title="Consultar disponibilidad y huecos libres en consultorios"
               >
-                <span className="material-symbols-outlined text-base">
-                  {isReorganizeMode ? 'lock_open' : 'drag_indicator'}
-                </span>
-                {isReorganizeMode ? 'Reorganizando...' : 'Reorganizar Turnos'}
+                <span className="material-symbols-outlined text-sm sm:text-base">search_check</span>
+                <span className="sm:hidden">Turnos Libres</span>
+                <span className="hidden sm:inline">Buscar Turnos Libres</span>
               </button>
-            )}
 
-            {canEdit && viewMode !== 'calendar' && (
-              <button
-                onClick={() => handleOpenNewSchedule()}
-                className="flex items-center gap-2 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl text-xs font-semibold shadow-sm shadow-blue-600/20 transition-all"
-              >
-                <span className="material-symbols-outlined text-base">add</span>
-                Asignar Horario
-              </button>
-            )}
+              {canEdit && viewMode === 'calendar' && (
+                <button
+                  onClick={() => {
+                    setEditingException({
+                      exception_type: 'vacaciones',
+                      start_date: selectedCalendarDateStr,
+                      end_date: selectedCalendarDateStr,
+                      professional_id: professionals[0]?.id || '',
+                      active: true,
+                      reason: ''
+                    });
+                    setIsExceptionModalOpen(true);
+                  }}
+                  className="flex-1 sm:flex-initial justify-center flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-2 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white rounded-xl text-[11px] sm:text-xs font-semibold shadow-sm shadow-amber-600/20 transition-all whitespace-nowrap"
+                >
+                  <span className="material-symbols-outlined text-sm sm:text-base">beach_access</span>
+                  <span className="sm:hidden">Novedad / Vacación</span>
+                  <span className="hidden sm:inline">Registrar Novedad / Vacación</span>
+                </button>
+              )}
+
+              {canEdit && (viewMode === 'grid' || (viewMode === 'calendar' && calendarSubView === 'day')) && (
+                <button
+                  onClick={() => {
+                    if (isReorganizeMode) {
+                      return;
+                    }
+                    reorganizeSnapshotRef.current = schedules.map(s => ({ ...s }));
+                    setIsReorganizeMode(true);
+                    if (isMobile) {
+                      setMobileScheduleLayout('grid');
+                    }
+                    showFeedback('Modo Reorganización activado — arrastrá los turnos. Confirmá o cancelá con los botones del banner.', 'success');
+                  }}
+                  className={`flex items-center justify-center gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all shadow-sm whitespace-nowrap ${
+                    isReorganizeMode
+                      ? 'bg-amber-500 text-white shadow-amber-500/30 ring-2 ring-amber-300 cursor-default'
+                      : 'bg-white hover:bg-slate-50 text-slate-700 border border-slate-200'
+                  }`}
+                  title={isReorganizeMode ? 'Usar los botones del banner para guardar o cancelar' : 'Activar modo de arrastre para mover turnos entre horarios, consultorios o días'}
+                >
+                  <span className="material-symbols-outlined text-sm sm:text-base">
+                    {isReorganizeMode ? 'lock_open' : 'drag_indicator'}
+                  </span>
+                  <span className="sm:hidden">{isReorganizeMode ? 'Reorganizando...' : 'Reorganizar'}</span>
+                  <span className="hidden sm:inline">{isReorganizeMode ? 'Reorganizando...' : 'Reorganizar Turnos'}</span>
+                </button>
+              )}
+
+              {canEdit && viewMode !== 'calendar' && (
+                <button
+                  onClick={() => handleOpenNewSchedule()}
+                  className="flex-1 sm:flex-initial justify-center flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl text-[11px] sm:text-xs font-semibold shadow-sm shadow-blue-600/20 transition-all whitespace-nowrap"
+                >
+                  <span className="material-symbols-outlined text-sm sm:text-base">add</span>
+                  Asignar Horario
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
         {/* Barra de Controles y Filtros para Vista Calendario */}
         {viewMode === 'calendar' && (
-          <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="mt-2.5 sm:mt-4 pt-2.5 sm:pt-3 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-2 sm:gap-3">
             {/* Navegación de Fecha Real */}
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
               {/* Botón Hoy */}
               <button
                 onClick={() => {
@@ -1285,7 +1881,7 @@ export const ConsultingRoomsPage: React.FC = () => {
 
               {/* Título de Fecha / Selector */}
               {calendarSubView === 'day' ? (
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
                   <input
                     type="date"
                     value={selectedCalendarDateStr}
@@ -1295,7 +1891,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                       const parts = e.target.value.split('-');
                       setCurrentCalendarDate(new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10)));
                     }}
-                    className="px-2.5 py-1 text-xs font-bold text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 cursor-pointer shadow-2xs"
+                    className="px-2 sm:px-2.5 py-1 text-xs font-bold text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-500 cursor-pointer shadow-2xs"
                   />
                   {(() => {
                     const parts = selectedCalendarDateStr.split('-');
@@ -1305,23 +1901,23 @@ export const ConsultingRoomsPage: React.FC = () => {
                     const hol = holidays.find(h => h.date === selectedCalendarDateStr);
 
                     return (
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-xs font-bold text-slate-700 bg-slate-100 px-2 py-1 rounded-lg">
                           {dayObj ? dayObj.name : (dayOfWeek === 6 ? 'Sábado' : 'Domingo')}
                         </span>
                         {hol && (
                           <span
-                            className={`text-xs font-bold px-2 py-0.5 rounded-lg flex items-center gap-1 ${
+                            className={`text-xs font-bold px-2 py-0.5 rounded-lg flex items-center gap-1 max-w-full ${
                               hol.holiday_type === 'sanidad'
                                 ? 'bg-purple-100 text-purple-700 border border-purple-200'
                                 : 'bg-rose-100 text-rose-700 border border-rose-200'
                             }`}
                             title={hol.notes || 'Feriado / Asueto'}
                           >
-                            <span className="material-symbols-outlined text-sm">
+                            <span className="material-symbols-outlined text-sm shrink-0">
                               {hol.holiday_type === 'sanidad' ? 'local_hospital' : 'flag'}
                             </span>
-                            {hol.name} ({hol.holiday_type === 'sanidad' ? 'Sanidad' : 'Feriado'})
+                            <span className="truncate">{hol.name} ({hol.holiday_type === 'sanidad' ? 'Sanidad' : 'Feriado'})</span>
                           </span>
                         )}
                       </div>
@@ -1329,13 +1925,13 @@ export const ConsultingRoomsPage: React.FC = () => {
                   })()}
                 </div>
               ) : (
-                <span className="text-xs font-bold text-slate-800 px-2 py-1 bg-white border border-slate-200 rounded-lg shadow-2xs">
+                <span className="text-xs font-bold text-slate-800 px-2.5 py-1 bg-white border border-slate-200 rounded-lg shadow-2xs">
                   {MONTH_NAMES[currentCalendarDate.getMonth()]} {currentCalendarDate.getFullYear()}
                 </span>
               )}
 
               {/* Selector Subvista Día vs Mes */}
-              <div className="flex bg-slate-100 p-0.5 rounded-lg border border-slate-200 ml-2">
+              <div className="flex bg-slate-100 p-0.5 rounded-lg border border-slate-200 sm:ml-1">
                 <button
                   onClick={() => setCalendarSubView('day')}
                   className={`px-2.5 py-0.5 rounded text-xs font-semibold transition-all ${
@@ -1350,46 +1946,22 @@ export const ConsultingRoomsPage: React.FC = () => {
                     calendarSubView === 'month' ? 'bg-white text-blue-600 shadow-2xs' : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Vista Mensual
+                  <span className="sm:hidden">Mes</span>
+                  <span className="hidden sm:inline">Vista Mensual</span>
                 </button>
               </div>
             </div>
 
             {/* Filtro Sector y Búsqueda */}
-            <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1 text-xs">
-                <span className="material-symbols-outlined text-slate-400 text-base">domain</span>
-                <select
-                  value={selectedSector}
-                  onChange={e => setSelectedSector(e.target.value)}
-                  className="bg-transparent text-slate-700 font-medium focus:outline-none cursor-pointer"
-                >
-                  <option value="all">Todos los sectores</option>
-                  {sectors.filter(s => s !== 'all').map(s => (
-                    <option key={s} value={s}>{s}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="relative">
-                <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-base">search</span>
-                <input
-                  type="text"
-                  placeholder="Buscar médico o novedad..."
-                  value={searchTerm}
-                  onChange={e => setSearchTerm(e.target.value)}
-                  className="pl-8 pr-3 py-1 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-blue-500 w-36 sm:w-48 text-slate-800"
-                />
-              </div>
-            </div>
+            {renderSectorSearchFilters('Buscar médico o novedad...')}
           </div>
         )}
 
         {/* Barra de Filtros Contextuales (para Vista Grilla) */}
         {viewMode === 'grid' && (
-          <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="mt-2.5 sm:mt-4 pt-2.5 sm:pt-3 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-2 sm:gap-3">
             {/* Tabs de Días de la Semana con soporte Drop */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-1 sm:pb-0">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full w-full lg:w-auto pb-0.5 sm:pb-0">
               {DAYS.map(day => {
                 const isSelected = selectedDay === day.id;
                 const countInDay = schedules.filter(s => s.day_of_week === day.id).length;
@@ -1425,7 +1997,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                         draggedScheduleRef.current = null;
                       }
                     }}
-                    className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                    className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
                       isDragOverThisDay
                         ? 'bg-amber-500 text-white ring-2 ring-amber-300 scale-105 shadow-md'
                         : isSelected
@@ -1434,7 +2006,8 @@ export const ConsultingRoomsPage: React.FC = () => {
                     }`}
                     title={isReorganizeMode ? `Soltar aquí para mover turno al ${day.name}` : undefined}
                   >
-                    <span>{day.name}</span>
+                    <span className="sm:hidden">{day.short}</span>
+                    <span className="hidden sm:inline">{day.name}</span>
                     <span
                       className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
                         isDragOverThisDay
@@ -1452,38 +2025,13 @@ export const ConsultingRoomsPage: React.FC = () => {
             </div>
 
             {/* Filtro por Sector y Búsqueda */}
-            <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1 text-xs">
-                <span className="material-symbols-outlined text-slate-400 text-base">domain</span>
-                <select
-                  value={selectedSector}
-                  onChange={e => setSelectedSector(e.target.value)}
-                  className="bg-transparent text-slate-700 font-medium focus:outline-none cursor-pointer"
-                >
-                  <option value="all">Todos los sectores</option>
-                  {sectors.filter(s => s !== 'all').map(s => (
-                    <option key={s} value={s}>{s}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="relative">
-                <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-base">search</span>
-                <input
-                  type="text"
-                  placeholder="Buscar médico..."
-                  value={searchTerm}
-                  onChange={e => setSearchTerm(e.target.value)}
-                  className="pl-8 pr-3 py-1 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-blue-500 w-36 sm:w-48 text-slate-800"
-                />
-              </div>
-            </div>
+            {renderSectorSearchFilters('Buscar médico...')}
           </div>
         )}
       </div>
 
       {/* Contenido Principal según el modo */}
-      <div className="flex-1 overflow-auto p-4 sm:p-6">
+      <div className="flex-1 md:overflow-auto p-3 sm:p-6 pb-20 sm:pb-6">
         {loading ? (
           <div className="h-64 flex flex-col items-center justify-center gap-3">
             <div className="w-8 h-8 border-3 border-blue-600/20 border-t-blue-600 rounded-full animate-spin" />
@@ -1495,36 +2043,23 @@ export const ConsultingRoomsPage: React.FC = () => {
             {viewMode === 'calendar' && (
               <div className="space-y-4">
                 {/* SUBVISTA 1: DÍA PUNTUAL CALENDARIO */}
-                {calendarSubView === 'day' && (
+                {calendarSubView === 'day' && (() => {
+                  const parts = selectedCalendarDateStr.split('-');
+                  const dateObj = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+                  const dayOfWeek = dateObj.getDay(); // 0: Dom ... 6: Sab
+                  const convertedDayOfWeek = dayOfWeek === 0 ? 7 : dayOfWeek;
+                  const baseDaySchedules = schedules.filter(s => s.day_of_week === convertedDayOfWeek);
+                  const dayExceptions = calendarExceptions.filter(ex =>
+                    ex.start_date <= selectedCalendarDateStr && ex.end_date >= selectedCalendarDateStr
+                  );
+                  const timeColW = isMobile ? 56 : 80;
+                  const roomColW = isMobile ? 125 : 140;
+
+                  return (
                   <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden flex flex-col">
                     {/* Banner de Modo Reorganización Activo */}
-                    {isReorganizeMode && (
-                      <div className="bg-amber-500 text-white px-4 py-2.5 flex items-center justify-between gap-3 shadow-xs animate-in fade-in duration-200">
-                        <div className="flex items-center gap-2 text-xs font-semibold">
-                          <span className="material-symbols-outlined text-lg animate-bounce">drag_indicator</span>
-                          <span>
-                            <strong>Modo Reorganización:</strong> Arrastrá los bloques para cambiar horario o consultorio. Los cambios <em>no se guardan</em> hasta que hagas clic en <strong>Guardar</strong>.
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            onClick={handleCancelReorganize}
-                            className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold px-3 py-1 rounded-lg shadow-sm transition-colors flex items-center gap-1"
-                            title="Descartar todos los movimientos y volver al estado original"
-                          >
-                            <span className="material-symbols-outlined text-sm">undo</span>
-                            Cancelar
-                          </button>
-                          <button
-                            onClick={handleFinalizeReorganize}
-                            className="bg-white hover:bg-green-50 text-green-800 text-xs font-bold px-3 py-1 rounded-lg shadow-sm transition-colors flex items-center gap-1"
-                            title="Guardar todos los cambios en la base de datos"
-                          >
-                            <span className="material-symbols-outlined text-sm">save</span>
-                            Guardar Cambios
-                          </button>
-                        </div>
-                      </div>
+                    {isReorganizeMode && renderReorganizeBanner(
+                      <>Arrastrá los bloques para cambiar horario o consultorio. Los cambios <em>no se guardan</em> hasta que hagas clic en <strong>Guardar</strong>.</>
                     )}
 
                     {/* Alerta de Feriado si el día seleccionado lo es */}
@@ -1532,16 +2067,16 @@ export const ConsultingRoomsPage: React.FC = () => {
                       const hol = holidays.find(h => h.date === selectedCalendarDateStr);
                       if (!hol) return null;
                       return (
-                        <div className={`p-4 border-b flex items-center justify-between gap-3 ${
+                        <div className={`p-3 sm:p-4 border-b flex flex-wrap items-center justify-between gap-2 sm:gap-3 ${
                           hol.holiday_type === 'sanidad'
                             ? 'bg-purple-50 text-purple-900 border-purple-200'
                             : 'bg-rose-50 text-rose-900 border-rose-200'
                         }`}>
-                          <div className="flex items-center gap-2.5">
-                            <span className="material-symbols-outlined text-xl">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="material-symbols-outlined text-xl shrink-0">
                               {hol.holiday_type === 'sanidad' ? 'medical_services' : 'event_busy'}
                             </span>
-                            <div>
+                            <div className="min-w-0">
                               <p className="text-xs font-bold uppercase tracking-wider">
                                 {hol.name} ({hol.holiday_type === 'sanidad' ? 'Día de la Sanidad - ATSA' : 'Feriado Nacional'})
                               </p>
@@ -1561,24 +2096,35 @@ export const ConsultingRoomsPage: React.FC = () => {
                       );
                     })()}
 
-                    {/* Grilla Horaria del Día Seleccionado con Excepciones Aplicadas */}
-                    <div className="overflow-auto max-h-[calc(100vh-250px)]">
-                      <div style={{ minWidth: `${80 + Math.max(1, filteredRooms.length) * 140}px` }}>
+                    {/* Switcher móvil Agenda vs Grilla */}
+                    {renderMobileScheduleToggle(baseDaySchedules.length)}
+
+                    {isMobile && mobileScheduleLayout === 'agenda' ? (
+                      renderMobileScheduleView({
+                        mode: 'calendar',
+                        baseSchedules: baseDaySchedules,
+                        dayExceptions,
+                        dayOfWeekForNew: convertedDayOfWeek
+                      })
+                    ) : (
+                    /* Grilla Horaria del Día Seleccionado con Excepciones Aplicadas */
+                    <div className="overflow-auto max-h-[70vh] md:max-h-[calc(100vh-250px)]">
+                      <div style={{ minWidth: `${timeColW + Math.max(1, filteredRooms.length) * roomColW}px` }}>
                         {/* Header de columnas: Consultorios */}
                         <div
                           style={{
                             display: 'grid',
-                            gridTemplateColumns: `80px repeat(${Math.max(1, filteredRooms.length)}, minmax(140px, 1fr))`
+                            gridTemplateColumns: `${timeColW}px repeat(${Math.max(1, filteredRooms.length)}, minmax(${roomColW}px, 1fr))`
                           }}
                           className="bg-slate-50 border-b border-slate-200 sticky top-0 z-30 shadow-xs"
                         >
-                          <div className="p-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider text-center border-r border-slate-200 sticky left-0 bg-slate-100 z-40 shadow-xs">
+                          <div className="p-2 sm:p-3 text-[10px] sm:text-[11px] font-bold text-slate-500 uppercase tracking-wider text-center border-r border-slate-200 sticky left-0 bg-slate-100 z-40 shadow-xs">
                             Hora
                           </div>
                           {filteredRooms.map(room => (
                             <div
                               key={room.id}
-                              className="p-3 border-r border-slate-200 last:border-r-0 flex flex-col items-center justify-center text-center bg-slate-50/95"
+                              className="p-2 sm:p-3 border-r border-slate-200 last:border-r-0 flex flex-col items-center justify-center text-center bg-slate-50/95"
                             >
                               <span className="text-xs font-bold text-slate-800">{room.name}</span>
                               <span className="text-[10px] text-slate-400 mt-0.5">{room.sector}</span>
@@ -1601,22 +2147,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                         </div>
 
                         {/* Timeline con cálculo dinámico (Plantilla Base + Novedades) */}
-                        {(() => {
-                          const parts = selectedCalendarDateStr.split('-');
-                          const dateObj = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
-                          const dayOfWeek = dateObj.getDay(); // 0: Dom ... 6: Sab
-                          const convertedDayOfWeek = dayOfWeek === 0 ? 7 : dayOfWeek;
-
-                          // Horarios base de la plantilla para este día de la semana
-                          const baseDaySchedules = schedules.filter(s => s.day_of_week === convertedDayOfWeek);
-
-                          // Novedades activas para esta fecha específica
-                          const dayExceptions = calendarExceptions.filter(ex =>
-                            ex.start_date <= selectedCalendarDateStr && ex.end_date >= selectedCalendarDateStr
-                          );
-
-                          return (
-                            <div className="relative" style={{ height: `${(TIME_SLOTS.length - 1) * 44}px` }}>
+                        <div className="relative" style={{ height: `${(TIME_SLOTS.length - 1) * 44}px` }}>
                               {/* Rejilla de Fondo */}
                               <div className="absolute inset-0 divide-y divide-slate-100 pointer-events-none">
                                 {TIME_SLOTS.slice(0, -1).map(slot => (
@@ -1624,11 +2155,11 @@ export const ConsultingRoomsPage: React.FC = () => {
                                     key={slot}
                                     style={{
                                       display: 'grid',
-                                      gridTemplateColumns: `80px repeat(${Math.max(1, filteredRooms.length)}, minmax(140px, 1fr))`
+                                      gridTemplateColumns: `${timeColW}px repeat(${Math.max(1, filteredRooms.length)}, minmax(${roomColW}px, 1fr))`
                                     }}
                                     className="h-[44px]"
                                   >
-                                    <div className="px-2 py-1 text-[11px] font-semibold text-slate-500 flex items-center justify-center border-r border-slate-200 bg-slate-50/95 sticky left-0 z-20 shadow-2xs pointer-events-auto">
+                                    <div className="px-1 sm:px-2 py-1 text-[10px] sm:text-[11px] font-semibold text-slate-500 flex items-center justify-center border-r border-slate-200 bg-slate-50/95 sticky left-0 z-20 shadow-2xs pointer-events-auto">
                                       {slot}
                                     </div>
                                     {filteredRooms.map(room => (
@@ -1645,7 +2176,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                               <div
                                 style={{
                                   display: 'grid',
-                                  gridTemplateColumns: `80px repeat(${Math.max(1, filteredRooms.length)}, minmax(140px, 1fr))`
+                                  gridTemplateColumns: `${timeColW}px repeat(${Math.max(1, filteredRooms.length)}, minmax(${roomColW}px, 1fr))`
                                 }}
                                 className="absolute inset-0 pointer-events-none"
                               >
@@ -1729,7 +2260,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                                           return (
                                             <button
                                               key={slot}
-                                              onClick={() => !isReorganizeMode && handleOpenNewSchedule(room.id, slot)}
+                                              onClick={() => !isReorganizeMode && handleOpenNewSchedule(room.id, slot, convertedDayOfWeek)}
                                               onDragOver={e => {
                                                 if (canEdit && isReorganizeMode) {
                                                   e.preventDefault();
@@ -1966,282 +2497,370 @@ export const ConsultingRoomsPage: React.FC = () => {
                                 })}
                               </div>
                             </div>
-                          );
-                        })()}
                       </div>
                     </div>
+                    )}
                   </div>
-                )}
+                  );
+                })()}
 
                 {/* SUBVISTA 2: VISTA MENSUAL (CALENDARIO DE 30/31 DÍAS CON NOVEDADES) */}
                 {calendarSubView === 'month' && (
-                  <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6">
-                    <div className="grid grid-cols-7 gap-px bg-slate-200 rounded-xl overflow-hidden border border-slate-200">
-                      {['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'].map(d => (
-                        <div key={d} className="bg-slate-50 p-2.5 text-center text-xs font-bold text-slate-500">
-                          {d}
-                        </div>
-                      ))}
+                  <div className="space-y-4">
+                    <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-2.5 sm:p-6">
+                      <div className="grid grid-cols-7 gap-px bg-slate-200 rounded-xl overflow-hidden border border-slate-200">
+                        {(isMobile
+                          ? ['Lu', 'Ma', 'Mi', 'Ju', 'Vi', 'Sá', 'Do']
+                          : ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom']
+                        ).map(d => (
+                          <div key={d} className="bg-slate-50 p-1.5 sm:p-2.5 text-center text-[11px] sm:text-xs font-bold text-slate-500">
+                            {d}
+                          </div>
+                        ))}
 
-                      {(() => {
-                        const year = currentCalendarDate.getFullYear();
-                        const month = currentCalendarDate.getMonth();
-                        const firstDayOfMonth = new Date(year, month, 1);
-                        const daysInMonth = new Date(year, month + 1, 0).getDate();
+                        {(() => {
+                          const year = currentCalendarDate.getFullYear();
+                          const month = currentCalendarDate.getMonth();
+                          const firstDayOfMonth = new Date(year, month, 1);
+                          const daysInMonth = new Date(year, month + 1, 0).getDate();
 
-                        // Día de inicio (0: Domingo, 1: Lunes ...)
-                        let startDay = firstDayOfMonth.getDay() - 1;
-                        if (startDay === -1) startDay = 6; // Domingo
+                          let startDay = firstDayOfMonth.getDay() - 1;
+                          if (startDay === -1) startDay = 6; // Domingo
 
-                        const cells = [];
-                        // Relleno días del mes anterior
-                        for (let i = 0; i < startDay; i++) {
-                          cells.push(
-                            <div key={`empty-${i}`} className="bg-slate-50/40 min-h-[110px] p-2" />
-                          );
-                        }
-
-                        // Días del mes
-                        for (let day = 1; day <= daysInMonth; day++) {
-                          const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-                          const isSelected = dateStr === selectedCalendarDateStr;
-                          const todayStr = formatDateToISO(new Date());
-                          const isToday = dateStr === todayStr;
-
-                          const hol = holidays.find(h => h.date === dateStr);
-                          const dayExceptions = calendarExceptions.filter(ex =>
-                            ex.start_date <= dateStr && ex.end_date >= dateStr
-                          );
-
-                          // Cálculo de ocupación del día
-                          const dayDate = new Date(year, month, day);
-                          const dayOfWeek = dayDate.getDay(); // 0: Dom, 1: Lun, ..., 6: Sáb
-                          const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-
-                          let occupiedRoomsCount = 0;
-                          let totalDayHours = 0;
-                          let dayOccupancyPercent = 0;
-
-                          if (!isWeekend && !hol) {
-                            // Turnos regulares para este día de la semana (1 = Lun .. 5 = Vie)
-                            const baseDaySchedules = schedules.filter(s => s.day_of_week === dayOfWeek);
-
-                            // IDs de profesionales con novedades que liberan consultorio (vacaciones/ausencia sin reemplazo)
-                            const absentProfIds = new Set(
-                              dayExceptions
-                                .filter(ex => ex.exception_type === 'vacaciones' || ex.exception_type === 'ausencia')
-                                .map(ex => ex.professional_id)
+                          const cells = [];
+                          for (let i = 0; i < startDay; i++) {
+                            cells.push(
+                              <div key={`empty-${i}`} className="bg-slate-50/40 min-h-[56px] sm:min-h-[110px] p-1 sm:p-2" />
                             );
-
-                            // Consultorios efectivamente ocupados
-                            const activeConsultingRooms = new Set<string>();
-                            let totalMinutes = 0;
-
-                            baseDaySchedules.forEach(s => {
-                              // Si el profesional está ausente y no hay excepción de reemplazo específica, no suma ocupación
-                              if (!absentProfIds.has(s.professional_id)) {
-                                activeConsultingRooms.add(s.consulting_room_id);
-                                const diff = Math.max(0, timeToMinutes(s.end_time) - timeToMinutes(s.start_time));
-                                totalMinutes += diff;
-                              }
-                            });
-
-                            // Sumar reemplazos o turnos especiales asignados en exceptions
-                            dayExceptions.forEach(ex => {
-                              if (ex.exception_type === 'reemplazo' && ex.consulting_room_id) {
-                                activeConsultingRooms.add(ex.consulting_room_id);
-                                if (ex.start_time && ex.end_time) {
-                                  totalMinutes += Math.max(0, timeToMinutes(ex.end_time) - timeToMinutes(ex.start_time));
-                                }
-                              }
-                            });
-
-                            occupiedRoomsCount = activeConsultingRooms.size;
-                            totalDayHours = Math.round((totalMinutes / 60) * 10) / 10;
-
-                            const activeRoomsTotal = rooms.filter(r => r.active).length;
-                            const totalAvailableHours = activeRoomsTotal * 14; // 14hs diarias (07:00 a 21:00)
-                            dayOccupancyPercent = totalAvailableHours > 0
-                              ? Math.min(100, Math.round((totalDayHours / totalAvailableHours) * 100))
-                              : 0;
                           }
 
-                          cells.push(
-                            <div
-                              key={day}
-                              onClick={() => {
-                                setSelectedCalendarDateStr(dateStr);
-                                setCalendarSubView('day');
-                              }}
-                              className={`bg-white min-h-[110px] p-2 transition-all cursor-pointer hover:bg-blue-50/40 flex flex-col justify-between group ${
-                                isSelected ? 'ring-2 ring-blue-500 bg-blue-50/20' : ''
-                              } ${hol ? 'bg-rose-50/30' : ''}`}
-                            >
-                              <div>
-                                <div className="flex items-center justify-between">
-                                  <span className={`text-xs font-bold ${
-                                    isToday
-                                      ? 'w-6 h-6 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs'
-                                      : 'text-slate-800'
-                                  }`}>
-                                    {day}
-                                  </span>
+                          for (let day = 1; day <= daysInMonth; day++) {
+                            const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+                            const isSelected = dateStr === selectedCalendarDateStr;
+                            const todayStr = formatDateToISO(new Date());
+                            const isToday = dateStr === todayStr;
 
-                                  {hol && (
-                                    <span
-                                      className={`text-[9px] px-1.5 py-0.2 rounded font-extrabold uppercase ${
+                            const {
+                              isWeekend,
+                              hol,
+                              dayExceptions,
+                              occupiedRoomsCount,
+                              totalDayHours,
+                              dayOccupancyPercent
+                            } = computeDateDayStats(dateStr);
+
+                            cells.push(
+                              <div
+                                key={day}
+                                onClick={() => {
+                                  setSelectedCalendarDateStr(dateStr);
+                                  if (!isMobile) {
+                                    setCalendarSubView('day');
+                                  }
+                                }}
+                                className={`bg-white min-h-[56px] sm:min-h-[110px] p-1 sm:p-2 transition-all cursor-pointer hover:bg-blue-50/40 flex flex-col justify-between group ${
+                                  isSelected ? 'ring-2 ring-inset sm:ring-2 ring-blue-500 bg-blue-50/30' : ''
+                                } ${hol ? 'bg-rose-50/30' : ''}`}
+                              >
+                                {isMobile ? (
+                                  /* Celda compacta para celulares */
+                                  <div className="flex flex-col items-center justify-between h-full gap-1">
+                                    <span className={`text-[11px] font-bold ${
+                                      isToday
+                                        ? 'w-5 h-5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs'
+                                        : 'text-slate-800'
+                                    }`}>
+                                      {day}
+                                    </span>
+
+                                    {hol ? (
+                                      <span className={`text-[8px] px-1 rounded font-extrabold uppercase ${
                                         hol.holiday_type === 'sanidad'
                                           ? 'bg-purple-100 text-purple-700'
                                           : 'bg-rose-100 text-rose-700'
-                                      }`}
-                                      title={hol.name}
-                                    >
-                                      {hol.holiday_type === 'sanidad' ? 'Sanidad' : 'Feriado'}
-                                    </span>
-                                  )}
-
-                                  {!hol && !isWeekend && (
-                                    <span
-                                      className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${
+                                      }`}>
+                                        {hol.holiday_type === 'sanidad' ? 'SAN' : 'FER'}
+                                      </span>
+                                    ) : !isWeekend ? (
+                                      <span className={`text-[8px] px-1 rounded font-bold leading-tight ${
                                         dayOccupancyPercent >= 70
                                           ? 'bg-emerald-100 text-emerald-800'
                                           : dayOccupancyPercent >= 40
                                           ? 'bg-blue-100 text-blue-800'
                                           : dayOccupancyPercent > 0
                                           ? 'bg-amber-100 text-amber-800'
-                                          : 'bg-slate-100 text-slate-500'
-                                      }`}
-                                      title={`${occupiedRoomsCount} consultorios con turnos (${totalDayHours} hs)`}
-                                    >
-                                      {dayOccupancyPercent}% ocupado
-                                    </span>
-                                  )}
-                                </div>
-
-                                {hol && (
-                                  <p className="text-[10px] text-rose-700 font-bold truncate mt-1" title={hol.name}>
-                                    {hol.name}
-                                  </p>
-                                )}
-
-                                {!hol && !isWeekend && occupiedRoomsCount > 0 && (
-                                  <div className="mt-1.5 space-y-1">
-                                    <div className="flex items-center justify-between text-[10px] text-slate-500">
-                                      <span className="flex items-center gap-1">
-                                        <span className="material-symbols-outlined text-[11px] text-slate-400">meeting_room</span>
-                                        <strong className="text-slate-700">{occupiedRoomsCount}</strong>/{rooms.filter(r => r.active).length} cons.
+                                          : 'bg-slate-100 text-slate-400'
+                                      }`}>
+                                        {dayOccupancyPercent}%
                                       </span>
-                                      <span className="font-semibold text-slate-600">{totalDayHours}h</span>
-                                    </div>
-                                    <div className="w-full h-1 bg-slate-100 rounded-full overflow-hidden">
-                                      <div
-                                        className={`h-full rounded-full transition-all ${
-                                          dayOccupancyPercent >= 70
-                                            ? 'bg-emerald-500'
-                                            : dayOccupancyPercent >= 40
-                                            ? 'bg-blue-500'
-                                            : 'bg-amber-500'
-                                        }`}
-                                        style={{ width: `${dayOccupancyPercent}%` }}
-                                      />
-                                    </div>
-                                  </div>
-                                )}
+                                    ) : (
+                                      <span className="text-[8px] text-slate-300 font-semibold">—</span>
+                                    )}
 
-                                {/* Lista compacta de novedades */}
-                                <div className="mt-1 space-y-0.5">
-                                  {dayExceptions.slice(0, 3).map(ex => {
-                                    const prof = ex.consulting_professionals?.full_name || 'Profesional';
-                                    const isVac = ex.exception_type === 'vacaciones';
-                                    const isRep = ex.exception_type === 'reemplazo';
-
-                                    return (
-                                      <div
-                                        key={ex.id}
-                                        className={`text-[9px] px-1.5 py-0.5 rounded font-semibold truncate ${
-                                          isVac
-                                            ? 'bg-amber-100 text-amber-800'
-                                            : isRep
-                                            ? 'bg-emerald-100 text-emerald-800'
-                                            : 'bg-slate-100 text-slate-700'
-                                        }`}
-                                        title={`${ex.exception_type}: ${prof}`}
-                                      >
-                                        {isVac ? '🏖️ ' : isRep ? '🔄 ' : '📌 '}
-                                        {prof.split(' ')[0]}
+                                    {dayExceptions.length > 0 && (
+                                      <div className="flex items-center justify-center gap-0.5">
+                                        {dayExceptions.slice(0, 3).map(ex => (
+                                          <span
+                                            key={ex.id}
+                                            className={`w-1.5 h-1.5 rounded-full ${
+                                              ex.exception_type === 'vacaciones'
+                                                ? 'bg-amber-500'
+                                                : ex.exception_type === 'reemplazo'
+                                                ? 'bg-emerald-500'
+                                                : 'bg-slate-400'
+                                            }`}
+                                          />
+                                        ))}
                                       </div>
-                                    );
-                                  })}
-                                  {dayExceptions.length > 3 && (
-                                    <p className="text-[9px] text-slate-400 font-semibold pl-1">
-                                      +{dayExceptions.length - 3} más
-                                    </p>
-                                  )}
-                                </div>
-                              </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  /* Celda completa para escritorio */
+                                  <>
+                                    <div>
+                                      <div className="flex items-center justify-between">
+                                        <span className={`text-xs font-bold ${
+                                          isToday
+                                            ? 'w-6 h-6 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs'
+                                            : 'text-slate-800'
+                                        }`}>
+                                          {day}
+                                        </span>
 
-                              <div className="opacity-0 group-hover:opacity-100 transition-opacity flex justify-end">
-                                <span className="text-[10px] text-blue-600 font-bold flex items-center gap-0.5">
-                                  Ver día
-                                  <span className="material-symbols-outlined text-xs">arrow_forward</span>
-                                </span>
+                                        {hol && (
+                                          <span
+                                            className={`text-[9px] px-1.5 py-0.2 rounded font-extrabold uppercase ${
+                                              hol.holiday_type === 'sanidad'
+                                                ? 'bg-purple-100 text-purple-700'
+                                                : 'bg-rose-100 text-rose-700'
+                                            }`}
+                                            title={hol.name}
+                                          >
+                                            {hol.holiday_type === 'sanidad' ? 'Sanidad' : 'Feriado'}
+                                          </span>
+                                        )}
+
+                                        {!hol && !isWeekend && (
+                                          <span
+                                            className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${
+                                              dayOccupancyPercent >= 70
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : dayOccupancyPercent >= 40
+                                                ? 'bg-blue-100 text-blue-800'
+                                                : dayOccupancyPercent > 0
+                                                ? 'bg-amber-100 text-amber-800'
+                                                : 'bg-slate-100 text-slate-500'
+                                            }`}
+                                            title={`${occupiedRoomsCount} consultorios con turnos (${totalDayHours} hs)`}
+                                          >
+                                            {dayOccupancyPercent}% ocupado
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      {hol && (
+                                        <p className="text-[10px] text-rose-700 font-bold truncate mt-1" title={hol.name}>
+                                          {hol.name}
+                                        </p>
+                                      )}
+
+                                      {!hol && !isWeekend && occupiedRoomsCount > 0 && (
+                                        <div className="mt-1.5 space-y-1">
+                                          <div className="flex items-center justify-between text-[10px] text-slate-500">
+                                            <span className="flex items-center gap-1">
+                                              <span className="material-symbols-outlined text-[11px] text-slate-400">meeting_room</span>
+                                              <strong className="text-slate-700">{occupiedRoomsCount}</strong>/{rooms.filter(r => r.active).length} cons.
+                                            </span>
+                                            <span className="font-semibold text-slate-600">{totalDayHours}h</span>
+                                          </div>
+                                          <div className="w-full h-1 bg-slate-100 rounded-full overflow-hidden">
+                                            <div
+                                              className={`h-full rounded-full transition-all ${
+                                                dayOccupancyPercent >= 70
+                                                  ? 'bg-emerald-500'
+                                                  : dayOccupancyPercent >= 40
+                                                  ? 'bg-blue-500'
+                                                  : 'bg-amber-500'
+                                              }`}
+                                              style={{ width: `${dayOccupancyPercent}%` }}
+                                            />
+                                          </div>
+                                        </div>
+                                      )}
+
+                                      {/* Lista compacta de novedades */}
+                                      <div className="mt-1 space-y-0.5">
+                                        {dayExceptions.slice(0, 3).map(ex => {
+                                          const prof = ex.consulting_professionals?.full_name || 'Profesional';
+                                          const isVac = ex.exception_type === 'vacaciones';
+                                          const isRep = ex.exception_type === 'reemplazo';
+
+                                          return (
+                                            <div
+                                              key={ex.id}
+                                              className={`text-[9px] px-1.5 py-0.5 rounded font-semibold truncate ${
+                                                isVac
+                                                  ? 'bg-amber-100 text-amber-800'
+                                                  : isRep
+                                                  ? 'bg-emerald-100 text-emerald-800'
+                                                  : 'bg-slate-100 text-slate-700'
+                                              }`}
+                                              title={`${ex.exception_type}: ${prof}`}
+                                            >
+                                              {isVac ? '🏖️ ' : isRep ? '🔄 ' : '📌 '}
+                                              {prof.split(' ')[0]}
+                                            </div>
+                                          );
+                                        })}
+                                        {dayExceptions.length > 3 && (
+                                          <p className="text-[9px] text-slate-400 font-semibold pl-1">
+                                            +{dayExceptions.length - 3} más
+                                          </p>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="opacity-0 group-hover:opacity-100 transition-opacity flex justify-end">
+                                      <span className="text-[10px] text-blue-600 font-bold flex items-center gap-0.5">
+                                        Ver día
+                                        <span className="material-symbols-outlined text-xs">arrow_forward</span>
+                                      </span>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          return cells;
+                        })()}
+                      </div>
+                    </div>
+
+                    {/* Resumen del día seleccionado en móvil */}
+                    {isMobile && (() => {
+                      const stats = computeDateDayStats(selectedCalendarDateStr);
+                      const [yStr, mStr, dStr] = selectedCalendarDateStr.split('-');
+                      const dayName = DAYS.find(d => d.id === (stats.dayOfWeek === 0 ? 7 : stats.dayOfWeek))?.name
+                        || (stats.dayOfWeek === 6 ? 'Sábado' : 'Domingo');
+
+                      return (
+                        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Día Seleccionado</p>
+                              <h3 className="text-sm font-bold text-slate-900">
+                                {dayName} {dStr}/{mStr}/{yStr}
+                              </h3>
+                            </div>
+                            <button
+                              onClick={() => setCalendarSubView('day')}
+                              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-xs active:scale-95 transition-all"
+                            >
+                              Ver agenda
+                              <span className="material-symbols-outlined text-sm">arrow_forward</span>
+                            </button>
+                          </div>
+
+                          {stats.hol ? (
+                            <div className={`p-3 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+                              stats.hol.holiday_type === 'sanidad'
+                                ? 'bg-purple-50 border-purple-200 text-purple-800'
+                                : 'bg-rose-50 border-rose-200 text-rose-800'
+                            }`}>
+                              <span className="material-symbols-outlined text-base">
+                                {stats.hol.holiday_type === 'sanidad' ? 'local_hospital' : 'event_busy'}
+                              </span>
+                              <span>{stats.hol.name}</span>
+                            </div>
+                          ) : stats.isWeekend ? (
+                            <p className="text-xs text-slate-500">Fin de semana sin atención programada de consultorios.</p>
+                          ) : (
+                            <div className="grid grid-cols-3 gap-2">
+                              <div className="bg-slate-50 rounded-xl p-2.5 text-center border border-slate-100">
+                                <p className="text-[10px] text-slate-400 font-semibold">Ocupación</p>
+                                <p className="text-sm font-black text-blue-600">{stats.dayOccupancyPercent}%</p>
+                              </div>
+                              <div className="bg-slate-50 rounded-xl p-2.5 text-center border border-slate-100">
+                                <p className="text-[10px] text-slate-400 font-semibold">Consultorios</p>
+                                <p className="text-sm font-black text-slate-800">
+                                  {stats.occupiedRoomsCount}/{rooms.filter(r => r.active).length}
+                                </p>
+                              </div>
+                              <div className="bg-slate-50 rounded-xl p-2.5 text-center border border-slate-100">
+                                <p className="text-[10px] text-slate-400 font-semibold">Horas</p>
+                                <p className="text-sm font-black text-slate-800">{stats.totalDayHours}h</p>
                               </div>
                             </div>
-                          );
-                        }
+                          )}
 
-                        return cells;
-                      })()}
-                    </div>
+                          {stats.dayExceptions.length > 0 && (
+                            <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                                Novedades ({stats.dayExceptions.length})
+                              </p>
+                              {stats.dayExceptions.map(ex => {
+                                const prof = ex.consulting_professionals?.full_name || 'Profesional';
+                                return (
+                                  <div
+                                    key={ex.id}
+                                    onClick={() => {
+                                      if (!canEdit) return;
+                                      setEditingException({ ...ex });
+                                      setIsExceptionModalOpen(true);
+                                    }}
+                                    className="px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-2 text-xs"
+                                  >
+                                    <span className="font-semibold text-slate-800 truncate">{prof}</span>
+                                    <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 shrink-0">
+                                      {ex.exception_type.replace('_', ' ')}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
             )}
 
             {/* ==================== VISTA 1: GRILLA BASE SEMANAL (PLANTILLA) ==================== */}
-            {viewMode === 'grid' && (
+            {viewMode === 'grid' && (() => {
+              const timeColW = isMobile ? 56 : 80;
+              const roomColW = isMobile ? 125 : 140;
+
+              return (
               <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden flex flex-col">
                 {/* Banner de Modo Reorganización Activo */}
-                {isReorganizeMode && (
-                  <div className="bg-amber-500 text-white px-4 py-2.5 flex items-center justify-between gap-3 shadow-xs animate-in fade-in duration-200">
-                    <div className="flex items-center gap-2 text-xs font-semibold">
-                      <span className="material-symbols-outlined text-lg animate-bounce">drag_indicator</span>
-                      <span>
-                        <strong>Modo Reorganización:</strong> Arrastrá los turnos para cambiar horario, consultorio o día. Los cambios <em>no se guardan</em> hasta que hagas clic en <strong>Guardar</strong>.
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        onClick={handleCancelReorganize}
-                        className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold px-3 py-1 rounded-lg shadow-sm transition-colors flex items-center gap-1"
-                        title="Descartar todos los movimientos y volver al estado original"
-                      >
-                        <span className="material-symbols-outlined text-sm">undo</span>
-                        Cancelar
-                      </button>
-                      <button
-                        onClick={handleFinalizeReorganize}
-                        className="bg-white hover:bg-green-50 text-green-800 text-xs font-bold px-3 py-1 rounded-lg shadow-sm transition-colors flex items-center gap-1"
-                        title="Guardar todos los cambios en la base de datos"
-                      >
-                        <span className="material-symbols-outlined text-sm">save</span>
-                        Guardar Cambios
-                      </button>
-                    </div>
-                  </div>
+                {isReorganizeMode && renderReorganizeBanner(
+                  <>Arrastrá los turnos para cambiar horario, consultorio o día. Los cambios <em>no se guardan</em> hasta que hagas clic en <strong>Guardar</strong>.</>
                 )}
 
-                <div className="overflow-auto max-h-[calc(100vh-250px)]">
-                  <div style={{ minWidth: `${80 + Math.max(1, filteredRooms.length) * 140}px` }}>
+                {/* Switcher móvil Agenda vs Grilla */}
+                {renderMobileScheduleToggle(daySchedules.length)}
+
+                {isMobile && mobileScheduleLayout === 'agenda' ? (
+                  renderMobileScheduleView({
+                    mode: 'grid',
+                    baseSchedules: daySchedules,
+                    dayOfWeekForNew: selectedDay
+                  })
+                ) : (
+                <div className="overflow-auto max-h-[70vh] md:max-h-[calc(100vh-250px)]">
+                  <div style={{ minWidth: `${timeColW + Math.max(1, filteredRooms.length) * roomColW}px` }}>
                     {/* Header de columnas: Consultorios */}
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: `80px repeat(${Math.max(1, filteredRooms.length)}, minmax(140px, 1fr))`
+                        gridTemplateColumns: `${timeColW}px repeat(${Math.max(1, filteredRooms.length)}, minmax(${roomColW}px, 1fr))`
                       }}
                       className="bg-slate-50 border-b border-slate-200 sticky top-0 z-30 shadow-xs"
                     >
-                      <div className="p-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider text-center border-r border-slate-200 sticky left-0 bg-slate-100 z-40 shadow-xs">
+                      <div className="p-2 sm:p-3 text-[10px] sm:text-[11px] font-bold text-slate-500 uppercase tracking-wider text-center border-r border-slate-200 sticky left-0 bg-slate-100 z-40 shadow-xs">
                         Hora
                       </div>
                       {filteredRooms.map(room => {
@@ -2256,7 +2875,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                         return (
                           <div
                             key={room.id}
-                            className="p-3 border-r border-slate-200 last:border-r-0 flex flex-col items-center justify-center text-center bg-slate-50/95"
+                            className="p-2 sm:p-3 border-r border-slate-200 last:border-r-0 flex flex-col items-center justify-center text-center bg-slate-50/95"
                           >
                             <span className="text-xs font-bold text-slate-800">{room.name}</span>
                             <div className="flex items-center gap-1.5 mt-0.5">
@@ -2300,11 +2919,11 @@ export const ConsultingRoomsPage: React.FC = () => {
                             key={slot}
                             style={{
                               display: 'grid',
-                              gridTemplateColumns: `80px repeat(${Math.max(1, filteredRooms.length)}, minmax(140px, 1fr))`
+                              gridTemplateColumns: `${timeColW}px repeat(${Math.max(1, filteredRooms.length)}, minmax(${roomColW}px, 1fr))`
                             }}
                             className="h-[44px]"
                           >
-                            <div className="px-2 py-1 text-[11px] font-semibold text-slate-500 flex items-center justify-center border-r border-slate-200 bg-slate-50/95 sticky left-0 z-20 shadow-2xs pointer-events-auto">
+                            <div className="px-1 sm:px-2 py-1 text-[10px] sm:text-[11px] font-semibold text-slate-500 flex items-center justify-center border-r border-slate-200 bg-slate-50/95 sticky left-0 z-20 shadow-2xs pointer-events-auto">
                               {slot}
                             </div>
                             {filteredRooms.map(room => (
@@ -2321,7 +2940,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                       <div
                         style={{
                           display: 'grid',
-                          gridTemplateColumns: `80px repeat(${Math.max(1, filteredRooms.length)}, minmax(140px, 1fr))`
+                          gridTemplateColumns: `${timeColW}px repeat(${Math.max(1, filteredRooms.length)}, minmax(${roomColW}px, 1fr))`
                         }}
                         className="absolute inset-0"
                       >
@@ -2517,64 +3136,68 @@ export const ConsultingRoomsPage: React.FC = () => {
                                         }`}>
                                           {prof?.full_name || 'Profesional'}
                                         </p>
-                                        {canEdit && (
-                                          <button
-                                            onClick={e => {
-                                              e.stopPropagation();
-                                              handleDeleteSchedule(sched.id);
-                                            }}
-                                            title="Eliminar asignación"
-                                            className="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-600 p-0.5 rounded transition-opacity shrink-0"
-                                          >
-                                            <span className="material-symbols-outlined text-xs">close</span>
-                                          </button>
+                                          {canEdit && (
+                                            <button
+                                              onClick={e => {
+                                                e.stopPropagation();
+                                                handleDeleteSchedule(sched.id);
+                                              }}
+                                              title="Eliminar asignación"
+                                              className="opacity-100 md:opacity-0 md:group-hover:opacity-100 text-slate-400 hover:text-rose-600 p-0.5 rounded transition-opacity shrink-0"
+                                            >
+                                              <span className="material-symbols-outlined text-xs">close</span>
+                                            </button>
+                                          )}
+                                        </div>
+                                        {!isShort && (
+                                          <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">
+                                            {prof?.specialty || 'General'}
+                                          </p>
                                         )}
                                       </div>
-                                      {!isShort && (
-                                        <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">
-                                          {prof?.specialty || 'General'}
-                                        </p>
-                                      )}
-                                    </div>
 
-                                    {/* Pie del bloque con horario y badges */}
-                                    <div className={`flex items-center justify-between gap-1 flex-wrap ${
-                                      isShort ? 'mt-0 pt-0' : 'mt-1 pt-1 border-t border-slate-200/50'
-                                    }`}>
-                                      <span className={`inline-flex items-center gap-0.5 font-bold text-slate-700 bg-white/90 rounded text-[9px] shadow-2xs border border-slate-200/60 ${
-                                        isShort ? 'px-1 py-0' : 'px-1.5 py-0.5 text-[10px]'
+                                      {/* Pie del bloque con horario y badges */}
+                                      <div className={`flex items-center justify-between gap-1 flex-wrap ${
+                                        isShort ? 'mt-0 pt-0' : 'mt-1 pt-1 border-t border-slate-200/50'
                                       }`}>
-                                        <span className="material-symbols-outlined text-[10px] text-blue-600">schedule</span>
-                                        {formatTime(sched.start_time)} - {formatTime(sched.end_time)}
-                                      </span>
-
-                                      {isTall && prof?.doctor_id && (
-                                        <span
-                                          className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-bold"
-                                          title="Médico vinculado"
-                                        >
-                                          Médico
+                                        <span className={`inline-flex items-center gap-0.5 font-bold text-slate-700 bg-white/90 rounded text-[9px] shadow-2xs border border-slate-200/60 ${
+                                          isShort ? 'px-1 py-0' : 'px-1.5 py-0.5 text-[10px]'
+                                        }`}>
+                                          <span className="material-symbols-outlined text-[10px] text-blue-600">schedule</span>
+                                          {formatTime(sched.start_time)} - {formatTime(sched.end_time)}
                                         </span>
-                                      )}
+
+                                        {isTall && prof?.doctor_id && (
+                                          <span
+                                            className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded font-bold"
+                                            title="Médico vinculado"
+                                          >
+                                            Médico
+                                          </span>
+                                        )}
+                                      </div>
                                     </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          );
-                        })}
+                                  );
+                                })}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
+                )}
               </div>
-            )}
+              );
+            })()}
 
             {/* ==================== VISTA 2: POR PROFESIONAL ==================== */}
             {viewMode === 'professionals' && (
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
                 {/* Lista de Profesionales */}
-                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 flex flex-col h-[calc(100vh-210px)] overflow-hidden">
+                <div className={`bg-white rounded-2xl border border-slate-200/80 shadow-xs p-3.5 sm:p-4 flex flex-col lg:h-[calc(100vh-210px)] lg:overflow-hidden ${
+                  mobileShowProfDetail ? 'hidden lg:flex' : 'flex'
+                }`}>
                   <div className="mb-3">
                     <h2 className="text-sm font-bold text-slate-900">Profesionales ({professionals.length})</h2>
                     <p className="text-xs text-slate-400">Seleccione un profesional para ver su agenda semanal</p>
@@ -2585,12 +3208,12 @@ export const ConsultingRoomsPage: React.FC = () => {
                         placeholder="Filtrar por nombre o especialidad..."
                         value={searchTerm}
                         onChange={e => setSearchTerm(e.target.value)}
-                        className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-blue-500 text-slate-800"
+                        className="w-full pl-8 pr-3 py-2 sm:py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-blue-500 text-slate-800"
                       />
                     </div>
                   </div>
 
-                  <div className="flex-1 overflow-y-auto divide-y divide-slate-100 pr-1">
+                  <div className="flex-1 lg:overflow-y-auto divide-y divide-slate-100 pr-0.5">
                     {professionals
                       .filter(p => {
                         const term = searchTerm.toLowerCase();
@@ -2611,28 +3234,34 @@ export const ConsultingRoomsPage: React.FC = () => {
                         return (
                           <div
                             key={prof.id}
-                            onClick={() => setSelectedProfessionalId(prof.id)}
-                            className={`p-3 rounded-xl cursor-pointer transition-all flex items-center justify-between ${
+                            onClick={() => {
+                              setSelectedProfessionalId(prof.id);
+                              setMobileShowProfDetail(true);
+                            }}
+                            className={`p-3 rounded-xl cursor-pointer transition-all flex items-center justify-between gap-2 ${
                               isSelected
                                 ? 'bg-blue-50/80 border border-blue-200'
                                 : 'hover:bg-slate-50'
                             }`}
                           >
-                            <div className="flex items-center gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
                               <div
                                 style={{ backgroundColor: prof.color || '#3B82F6' }}
-                                className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shadow-2xs"
+                                className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold shadow-2xs shrink-0"
                               >
                                 {prof.full_name.slice(0, 2).toUpperCase()}
                               </div>
-                              <div>
-                                <p className="text-xs font-bold text-slate-800">{prof.full_name}</p>
-                                <p className="text-[11px] text-slate-400">{prof.specialty || 'General'}</p>
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-slate-800 truncate">{prof.full_name}</p>
+                                <p className="text-[11px] text-slate-400 truncate">{prof.specialty || 'General'}</p>
                               </div>
                             </div>
-                            <div className="text-right">
-                              <span className="text-xs font-bold text-blue-600">{totalHours}h</span>
-                              <p className="text-[10px] text-slate-400">{profSchedules.length} turnos</p>
+                            <div className="text-right shrink-0 flex items-center gap-1.5">
+                              <div>
+                                <span className="text-xs font-bold text-blue-600">{totalHours}h</span>
+                                <p className="text-[10px] text-slate-400">{profSchedules.length} turnos</p>
+                              </div>
+                              <span className="material-symbols-outlined text-base text-slate-300 lg:hidden">chevron_right</span>
                             </div>
                           </div>
                         );
@@ -2641,12 +3270,14 @@ export const ConsultingRoomsPage: React.FC = () => {
                 </div>
 
                 {/* Detalle de Agenda del Profesional Seleccionado */}
-                <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6 h-[calc(100vh-210px)] overflow-y-auto">
+                <div className={`lg:col-span-2 bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-6 lg:h-[calc(100vh-210px)] lg:overflow-y-auto ${
+                  mobileShowProfDetail ? 'block' : 'hidden lg:block'
+                }`}>
                   {(() => {
                     const prof = professionals.find(p => p.id === selectedProfessionalId) || professionals[0];
                     if (!prof) {
                       return (
-                        <div className="h-full flex items-center justify-center text-slate-400 text-xs">
+                        <div className="h-full flex items-center justify-center text-slate-400 text-xs py-12">
                           No hay profesionales registrados
                         </div>
                       );
@@ -2656,17 +3287,26 @@ export const ConsultingRoomsPage: React.FC = () => {
 
                     return (
                       <div>
+                        {/* Botón volver en móvil */}
+                        <button
+                          onClick={() => setMobileShowProfDetail(false)}
+                          className="lg:hidden mb-3 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors"
+                        >
+                          <span className="material-symbols-outlined text-sm">arrow_back</span>
+                          Volver a Profesionales
+                        </button>
+
                         {/* Cabecera del profesional */}
-                        <div className="flex items-center justify-between pb-4 border-b border-slate-100">
-                          <div className="flex items-center gap-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                          <div className="flex items-start sm:items-center gap-3 min-w-0">
                             <div
                               style={{ backgroundColor: prof.color || '#3B82F6' }}
-                              className="w-12 h-12 rounded-2xl flex items-center justify-center text-white text-base font-bold shadow-sm"
+                              className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl flex items-center justify-center text-white text-base font-bold shadow-sm shrink-0"
                             >
                               {prof.full_name.slice(0, 2).toUpperCase()}
                             </div>
-                            <div>
-                              <div className="flex items-center gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
                                 <h2 className="text-base font-bold text-slate-900">{prof.full_name}</h2>
                                 {prof.doctor_id && (
                                   <span className="text-[10px] bg-blue-100 text-blue-700 px-2 py-0.5 rounded-md font-semibold flex items-center gap-1" title="Vinculado al Padrón de Médicos">
@@ -2681,7 +3321,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                                   </span>
                                 )}
                               </div>
-                              <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5">
+                              <div className="flex items-center gap-2 text-xs text-slate-500 mt-1 flex-wrap">
                                 <span className="font-medium text-blue-600 bg-blue-50 px-2 py-0.5 rounded-md">
                                   {prof.specialty || 'Especialidad General'}
                                 </span>
@@ -2705,7 +3345,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                                 });
                                 setIsScheduleModalOpen(true);
                               }}
-                              className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-xs font-semibold transition-all"
+                              className="w-full sm:w-auto justify-center flex items-center gap-1.5 px-3 py-2 sm:py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-xs font-semibold transition-all shrink-0"
                             >
                               <span className="material-symbols-outlined text-sm">add</span>
                               Agregar Horario
@@ -2714,7 +3354,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                         </div>
 
                         {/* Desglose por Días de la Semana */}
-                        <div className="mt-6 space-y-4">
+                        <div className="mt-5 sm:mt-6 space-y-4">
                           <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
                             Distribución Semanal
                           </h3>
@@ -2736,7 +3376,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                                   </div>
 
                                   {dayList.length === 0 ? (
-                                    <div className="flex-1 flex items-center justify-center py-6 text-[11px] text-slate-400 italic">
+                                    <div className="flex-1 flex items-center justify-center py-4 md:py-6 text-[11px] text-slate-400 italic">
                                       Sin turnos
                                     </div>
                                   ) : (
@@ -2746,23 +3386,23 @@ export const ConsultingRoomsPage: React.FC = () => {
                                           key={s.id}
                                           className="bg-white p-2.5 rounded-lg border border-slate-200 shadow-2xs group"
                                         >
-                                          <div className="flex items-center justify-between">
-                                            <span className="text-xs font-bold text-blue-600">
+                                          <div className="flex items-center justify-between gap-1">
+                                            <span className="text-xs font-bold text-blue-600 truncate">
                                               {s.consulting_rooms?.name}
                                             </span>
                                             {canEdit && (
-                                              <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                                              <div className="flex items-center gap-0.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity shrink-0">
                                                 <button
                                                   onClick={() => handleEditSchedule(s)}
-                                                  className="p-0.5 text-slate-400 hover:text-blue-600 rounded"
+                                                  className="p-1.5 md:p-0.5 text-slate-400 hover:text-blue-600 rounded"
                                                 >
-                                                  <span className="material-symbols-outlined text-xs">edit</span>
+                                                  <span className="material-symbols-outlined text-sm md:text-xs">edit</span>
                                                 </button>
                                                 <button
                                                   onClick={() => handleDeleteSchedule(s.id)}
-                                                  className="p-0.5 text-slate-400 hover:text-rose-600 rounded"
+                                                  className="p-1.5 md:p-0.5 text-slate-400 hover:text-rose-600 rounded"
                                                 >
-                                                  <span className="material-symbols-outlined text-xs">delete</span>
+                                                  <span className="material-symbols-outlined text-sm md:text-xs">delete</span>
                                                 </button>
                                               </div>
                                             )}
@@ -2791,64 +3431,102 @@ export const ConsultingRoomsPage: React.FC = () => {
 
             {/* ==================== VISTA 3: ANALÍTICAS & OCUPACIÓN ==================== */}
             {viewMode === 'analytics' && (
-              <div className="space-y-6">
+              <div className="space-y-4 sm:space-y-6">
                 {/* Métricas Resumen */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-4">
-                    <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
-                      <span className="material-symbols-outlined text-2xl">pie_chart</span>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                  <div className="bg-white p-3.5 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4">
+                    <div className="w-9 h-9 sm:w-12 sm:h-12 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+                      <span className="material-symbols-outlined text-lg sm:text-2xl">pie_chart</span>
                     </div>
-                    <div>
-                      <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Ocupación Global</p>
-                      <h3 className="text-2xl font-bold text-slate-900 mt-0.5">{analytics.globalRate}%</h3>
-                      <p className="text-[11px] text-slate-500">Meta sugerida: 70%</p>
-                    </div>
-                  </div>
-
-                  <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-4">
-                    <div className="w-12 h-12 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                      <span className="material-symbols-outlined text-2xl">schedule</span>
-                    </div>
-                    <div>
-                      <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Horas Ocupadas</p>
-                      <h3 className="text-2xl font-bold text-slate-900 mt-0.5">{analytics.totalOccupiedHours} hs</h3>
-                      <p className="text-[11px] text-slate-500">De {analytics.totalCapacityHours} hs disponibles</p>
+                    <div className="min-w-0">
+                      <p className="text-[10px] sm:text-xs font-semibold text-slate-400 uppercase tracking-wider leading-tight">Ocupación Global</p>
+                      <h3 className="text-xl sm:text-2xl font-bold text-slate-900 mt-0.5">{analytics.globalRate}%</h3>
+                      <p className="text-[10px] sm:text-[11px] text-slate-500">Meta sugerida: 70%</p>
                     </div>
                   </div>
 
-                  <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-4">
-                    <div className="w-12 h-12 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center">
-                      <span className="material-symbols-outlined text-2xl">meeting_room</span>
+                  <div className="bg-white p-3.5 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4">
+                    <div className="w-9 h-9 sm:w-12 sm:h-12 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                      <span className="material-symbols-outlined text-lg sm:text-2xl">schedule</span>
                     </div>
-                    <div>
-                      <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Consultorios Activos</p>
-                      <h3 className="text-2xl font-bold text-slate-900 mt-0.5">
+                    <div className="min-w-0">
+                      <p className="text-[10px] sm:text-xs font-semibold text-slate-400 uppercase tracking-wider leading-tight">Horas Ocupadas</p>
+                      <h3 className="text-xl sm:text-2xl font-bold text-slate-900 mt-0.5">{analytics.totalOccupiedHours} hs</h3>
+                      <p className="text-[10px] sm:text-[11px] text-slate-500">De {analytics.totalCapacityHours} hs disp.</p>
+                    </div>
+                  </div>
+
+                  <div className="bg-white p-3.5 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4">
+                    <div className="w-9 h-9 sm:w-12 sm:h-12 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
+                      <span className="material-symbols-outlined text-lg sm:text-2xl">meeting_room</span>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-[10px] sm:text-xs font-semibold text-slate-400 uppercase tracking-wider leading-tight">Consultorios</p>
+                      <h3 className="text-xl sm:text-2xl font-bold text-slate-900 mt-0.5">
                         {rooms.filter(r => r.active).length}
                       </h3>
-                      <p className="text-[11px] text-slate-500">En 2 sectores de la clínica</p>
+                      <p className="text-[10px] sm:text-[11px] text-slate-500">En {sectors.length - 1} sectores</p>
                     </div>
                   </div>
 
-                  <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-4">
-                    <div className="w-12 h-12 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
-                      <span className="material-symbols-outlined text-2xl">groups</span>
+                  <div className="bg-white p-3.5 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4">
+                    <div className="w-9 h-9 sm:w-12 sm:h-12 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+                      <span className="material-symbols-outlined text-lg sm:text-2xl">groups</span>
                     </div>
-                    <div>
-                      <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Profesionales</p>
-                      <h3 className="text-2xl font-bold text-slate-900 mt-0.5">{professionals.length}</h3>
-                      <p className="text-[11px] text-slate-500">Con turnos asignados</p>
+                    <div className="min-w-0">
+                      <p className="text-[10px] sm:text-xs font-semibold text-slate-400 uppercase tracking-wider leading-tight">Profesionales</p>
+                      <h3 className="text-xl sm:text-2xl font-bold text-slate-900 mt-0.5">{professionals.length}</h3>
+                      <p className="text-[10px] sm:text-[11px] text-slate-500">Con turnos asignados</p>
                     </div>
                   </div>
                 </div>
 
-                {/* Tabla de Ocupación por Consultorio */}
-                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6">
+                {/* Tabla / Tarjetas de Ocupación por Consultorio */}
+                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-6">
                   <h3 className="text-sm font-bold text-slate-900 mb-4">
                     Detalle de Capacidad y Ocupación por Consultorio
                   </h3>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
+                  {/* Vista tarjetas en móvil */}
+                  <div className="md:hidden space-y-2.5">
+                    {rooms.map(room => {
+                      const occMinutes = analytics.roomOccupationMap[room.id] || 0;
+                      const occHours = Math.round((occMinutes / 60) * 10) / 10;
+                      const maxHours = 70;
+                      const pct = Math.round((occHours / maxHours) * 100);
+
+                      return (
+                        <div key={room.id} className="p-3 rounded-xl bg-slate-50/70 border border-slate-200/70 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-800 truncate">{room.name}</p>
+                              <p className="text-[11px] text-slate-400 truncate">{room.sector}</p>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <span className="text-sm font-black text-slate-900">{pct}%</span>
+                              <p className="text-[10px] text-slate-500">{occHours} / {maxHours} hs</p>
+                            </div>
+                          </div>
+                          <div className="w-full h-2 bg-slate-200/70 rounded-full overflow-hidden">
+                            <div
+                              style={{ width: `${Math.min(pct, 100)}%` }}
+                              className={`h-full rounded-full ${
+                                pct >= 70
+                                  ? 'bg-emerald-500'
+                                  : pct >= 40
+                                  ? 'bg-blue-500'
+                                  : 'bg-amber-400'
+                              }`}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Tabla completa en escritorio */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full min-w-[650px] text-left text-xs">
                       <thead>
                         <tr className="border-b border-slate-100 text-slate-400 uppercase font-bold text-[10px]">
                           <th className="pb-3">Consultorio</th>
@@ -2899,10 +3577,10 @@ export const ConsultingRoomsPage: React.FC = () => {
 
             {/* ==================== VISTA 5: TARIFAS Y FINANZAS EJECUTIVAS (SUPERADMIN Y DIRECCIÓN) ==================== */}
             {viewMode === 'financial' && isExecutive && (
-              <div className="space-y-6">
+              <div className="space-y-4 sm:space-y-6">
                 {/* KPIs Financieros */}
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                  <div className="bg-gradient-to-br from-emerald-500 to-teal-700 p-5 rounded-2xl text-white shadow-md shadow-emerald-600/20">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                  <div className="bg-gradient-to-br from-emerald-500 to-teal-700 p-4 sm:p-5 rounded-2xl text-white shadow-md shadow-emerald-600/20">
                     <div className="flex items-center justify-between opacity-80 mb-2">
                       <span className="text-xs font-bold uppercase tracking-wider">Ingreso Mensual Estimado</span>
                       <span className="material-symbols-outlined">payments</span>
@@ -2915,7 +3593,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                     </p>
                   </div>
 
-                  <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs">
+                  <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs">
                     <div className="flex items-center justify-between text-slate-400 mb-2">
                       <span className="text-xs font-bold uppercase tracking-wider">Ingreso Semanal Efectivo</span>
                       <span className="material-symbols-outlined text-emerald-600">calendar_view_week</span>
@@ -2928,7 +3606,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                     </p>
                   </div>
 
-                  <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs">
+                  <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs">
                     <div className="flex items-center justify-between text-slate-400 mb-2">
                       <span className="text-xs font-bold uppercase tracking-wider">Potencial Máximo al 100%</span>
                       <span className="material-symbols-outlined text-blue-600">trending_up</span>
@@ -2941,7 +3619,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                     </p>
                   </div>
 
-                  <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-xs">
+                  <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200/80 shadow-xs">
                     <div className="flex items-center justify-between text-slate-400 mb-2">
                       <span className="text-xs font-bold uppercase tracking-wider">Eficiencia de Facturación</span>
                       <span className="material-symbols-outlined text-indigo-600">percent</span>
@@ -2958,7 +3636,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                 </div>
 
                 {/* Tabla 1: Tarifas y Rendimiento por Consultorio */}
-                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6">
+                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-6">
                   <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
@@ -2971,8 +3649,83 @@ export const ConsultingRoomsPage: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
+                  {/* Tarjetas en móvil */}
+                  <div className="md:hidden space-y-3">
+                    {rooms.map(room => {
+                      const fin = analytics.roomFinancials[room.id] || {
+                        hourlyRate: Number(room.hourly_rate) || 0,
+                        occupiedHours: 0,
+                        weeklyRevenue: 0,
+                        monthlyRevenue: 0,
+                        occupancyRate: 0,
+                        equipment: room.equipment || []
+                      };
+
+                      return (
+                        <div key={room.id} className="p-3.5 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  style={{ backgroundColor: room.color || '#3B82F6' }}
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                />
+                                <span className="text-xs font-bold text-slate-900 truncate">{room.name}</span>
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-0.5">{room.sector}</p>
+                            </div>
+                            <span className={`font-semibold px-2 py-0.5 rounded-md text-[11px] shrink-0 ${
+                              fin.hourlyRate > 0 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-amber-50 text-amber-700 border border-amber-200'
+                            }`}>
+                              ${fin.hourlyRate.toLocaleString('es-AR')}/h
+                            </span>
+                          </div>
+
+                          {room.equipment && room.equipment.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {room.equipment.map((eq, i) => (
+                                <span
+                                  key={i}
+                                  className="text-[10px] bg-white text-slate-700 px-1.5 py-0.5 rounded-md font-medium border border-slate-200/70"
+                                >
+                                  {eq}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/60 text-[11px]">
+                            <div>
+                              <p className="text-[10px] text-slate-400">Ocupación</p>
+                              <p className="font-semibold text-slate-700">{fin.occupiedHours}h ({fin.occupancyRate}%)</p>
+                            </div>
+                            <div>
+                              <p className="text-[10px] text-slate-400">Semanal</p>
+                              <p className="font-bold text-slate-800">${fin.weeklyRevenue.toLocaleString('es-AR')}</p>
+                            </div>
+                            <div>
+                              <p className="text-[10px] text-slate-400">Mensual</p>
+                              <p className="font-black text-emerald-700">${fin.monthlyRevenue.toLocaleString('es-AR')}</p>
+                            </div>
+                          </div>
+
+                          <button
+                            onClick={() => {
+                              setEditingRoom({ ...room });
+                              setIsRoomModalOpen(true);
+                            }}
+                            className="w-full py-2 bg-white hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1"
+                          >
+                            <span className="material-symbols-outlined text-xs">edit</span>
+                            Editar Tarifa / Equipos
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full min-w-[780px] text-left text-xs">
                       <thead>
                         <tr className="border-b border-slate-100 text-slate-400 uppercase font-bold text-[10px]">
                           <th className="pb-3">Consultorio</th>
@@ -3062,7 +3815,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                 </div>
 
                 {/* Tabla 2: Tarifas y Facturación por Profesional */}
-                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6">
+                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-6">
                   <div className="mb-4">
                     <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
                       <span className="material-symbols-outlined text-blue-600">group</span>
@@ -3073,8 +3826,60 @@ export const ConsultingRoomsPage: React.FC = () => {
                     </p>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
+                  {/* Tarjetas en móvil */}
+                  <div className="md:hidden space-y-3">
+                    {analytics.profFinancials.map(pf => {
+                      const profObj = professionals.find(p => p.id === pf.profId);
+                      return (
+                        <div key={pf.profId} className="p-3.5 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-900 truncate">{pf.fullName}</p>
+                              <p className="text-[11px] text-slate-400 truncate">{pf.specialty}</p>
+                            </div>
+                            {pf.customRate != null ? (
+                              <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md shrink-0">
+                                ${Number(pf.customRate).toLocaleString('es-AR')}/h esp.
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-slate-400 italic shrink-0">Tarifa base</span>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/60 text-[11px]">
+                            <div>
+                              <p className="text-[10px] text-slate-400">Horas/Sem</p>
+                              <p className="font-semibold text-slate-700">{pf.weeklyHours} hs</p>
+                            </div>
+                            <div>
+                              <p className="text-[10px] text-slate-400">Semanal</p>
+                              <p className="font-bold text-slate-800">${pf.weeklyRevenue.toLocaleString('es-AR')}</p>
+                            </div>
+                            <div>
+                              <p className="text-[10px] text-slate-400">Mensual</p>
+                              <p className="font-black text-emerald-700">${pf.monthlyRevenue.toLocaleString('es-AR')}</p>
+                            </div>
+                          </div>
+
+                          <button
+                            onClick={() => {
+                              if (profObj) {
+                                setEditingProf({ ...profObj });
+                                setIsProfModalOpen(true);
+                              }
+                            }}
+                            className="w-full py-2 bg-white hover:bg-blue-50 text-slate-700 hover:text-blue-700 border border-slate-200 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1"
+                          >
+                            <span className="material-symbols-outlined text-xs">edit</span>
+                            Editar Tarifa
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full min-w-[720px] text-left text-xs">
                       <thead>
                         <tr className="border-b border-slate-100 text-slate-400 uppercase font-bold text-[10px]">
                           <th className="pb-3">Profesional</th>
@@ -3137,10 +3942,10 @@ export const ConsultingRoomsPage: React.FC = () => {
 
             {/* ==================== VISTA 4: GESTIÓN DE ESPACIOS Y PROFESIONALES ==================== */}
             {viewMode === 'management' && canEdit && (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
                 {/* Gestión de Consultorios */}
-                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6">
-                  <div className="flex items-center justify-between mb-4">
+                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">Consultorios</h3>
                       <p className="text-xs text-slate-400">Administrar consultorios físicos y sectores</p>
@@ -3150,23 +3955,23 @@ export const ConsultingRoomsPage: React.FC = () => {
                         setEditingRoom({ name: '', sector: 'Planta Principal', color: '#3B82F6', active: true });
                         setIsRoomModalOpen(true);
                       }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs"
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs shrink-0"
                     >
                       <span className="material-symbols-outlined text-sm">add</span>
                       Nuevo Consultorio
                     </button>
                   </div>
 
-                  <div className="divide-y divide-slate-100 max-h-[500px] overflow-y-auto pr-1">
+                  <div className="divide-y divide-slate-100 lg:max-h-[500px] lg:overflow-y-auto pr-1">
                     {rooms.map(room => (
-                      <div key={room.id} className="py-3 flex items-center justify-between">
-                        <div className="flex items-center gap-3">
+                      <div key={room.id} className="py-3 flex items-center justify-between gap-2">
+                        <div className="flex items-start sm:items-center gap-3 min-w-0">
                           <span
                             style={{ backgroundColor: room.color || '#3B82F6' }}
-                            className="w-3 h-3 rounded-full"
+                            className="w-3 h-3 rounded-full shrink-0 mt-1 sm:mt-0"
                           />
-                          <div>
-                            <div className="flex items-center gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <p className="text-xs font-bold text-slate-800">{room.name}</p>
                               {Number(room.hourly_rate) > 0 && (
                                 <span className="text-[9px] bg-emerald-100 text-emerald-800 font-bold px-1.5 py-0.2 rounded">
@@ -3189,15 +3994,15 @@ export const ConsultingRoomsPage: React.FC = () => {
                             )}
                           </div>
                         </div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             onClick={() => {
                               setEditingRoom({ ...room });
                               setIsRoomModalOpen(true);
                             }}
-                            className="p-1 text-slate-400 hover:text-blue-600 rounded"
+                            className="p-2 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-slate-50"
                           >
-                            <span className="material-symbols-outlined text-sm">edit</span>
+                            <span className="material-symbols-outlined text-base sm:text-sm">edit</span>
                           </button>
                         </div>
                       </div>
@@ -3206,8 +4011,8 @@ export const ConsultingRoomsPage: React.FC = () => {
                 </div>
 
                 {/* Gestión de Profesionales */}
-                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-6">
-                  <div className="flex items-center justify-between mb-4">
+                <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">Profesionales</h3>
                       <p className="text-xs text-slate-400">Administrar médicos y especialistas</p>
@@ -3217,23 +4022,23 @@ export const ConsultingRoomsPage: React.FC = () => {
                         setEditingProf({ full_name: '', specialty: 'General', license_number: '', color: '#10B981', active: true });
                         setIsProfModalOpen(true);
                       }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold shadow-xs"
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold shadow-xs shrink-0"
                     >
                       <span className="material-symbols-outlined text-sm">add</span>
                       Nuevo Profesional
                     </button>
                   </div>
 
-                  <div className="divide-y divide-slate-100 max-h-[500px] overflow-y-auto pr-1">
+                  <div className="divide-y divide-slate-100 lg:max-h-[500px] lg:overflow-y-auto pr-1">
                     {professionals.map(prof => (
-                      <div key={prof.id} className="py-3 flex items-center justify-between">
-                        <div className="flex items-center gap-3">
+                      <div key={prof.id} className="py-3 flex items-center justify-between gap-2">
+                        <div className="flex items-start sm:items-center gap-3 min-w-0">
                           <span
                             style={{ backgroundColor: prof.color || '#10B981' }}
-                            className="w-3 h-3 rounded-full"
+                            className="w-3 h-3 rounded-full shrink-0 mt-1 sm:mt-0"
                           />
-                          <div>
-                            <div className="flex items-center gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
                               <p className="text-xs font-bold text-slate-800">{prof.full_name}</p>
                               {prof.doctor_id && (
                                 <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded-full font-bold flex items-center gap-0.5" title="Vinculado con Médico del Sistema">
@@ -3258,15 +4063,15 @@ export const ConsultingRoomsPage: React.FC = () => {
                             </p>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             onClick={() => {
                               setEditingProf({ ...prof });
                               setIsProfModalOpen(true);
                             }}
-                            className="p-1 text-slate-400 hover:text-blue-600 rounded"
+                            className="p-2 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-slate-50"
                           >
-                            <span className="material-symbols-outlined text-sm">edit</span>
+                            <span className="material-symbols-outlined text-base sm:text-sm">edit</span>
                           </button>
                         </div>
                       </div>
@@ -3281,33 +4086,35 @@ export const ConsultingRoomsPage: React.FC = () => {
 
       {/* ==================== MODAL: BUSCADOR INTELIGENTE DE TURNOS LIBRES ==================== */}
       {isFreeSlotFinderOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-2xl overflow-hidden animate-scaleIn flex flex-col max-h-[90vh]">
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
+          <div className="bg-white rounded-2xl sm:rounded-3xl shadow-2xl border border-slate-200 w-full max-w-2xl overflow-hidden animate-scaleIn flex flex-col max-h-[94vh] sm:max-h-[90vh]">
             {/* Cabecera del Buscador */}
-            <div className="px-6 py-4 bg-gradient-to-r from-slate-900 to-indigo-950 text-white flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-xl bg-blue-500/20 text-blue-400 flex items-center justify-center border border-blue-500/30">
-                  <span className="material-symbols-outlined text-xl">search_check</span>
+            <div className="px-4 py-3.5 sm:px-6 sm:py-4 bg-gradient-to-r from-slate-900 to-indigo-950 text-white flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-blue-500/20 text-blue-400 flex items-center justify-center border border-blue-500/30 shrink-0">
+                  <span className="material-symbols-outlined text-lg sm:text-xl">search_check</span>
                 </div>
-                <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-xs sm:text-sm font-bold text-white truncate">
                     Buscador de Disponibilidad y Turnos Libres
                   </h3>
-                  <p className="text-[11px] text-slate-300">
-                    Encuentre consultorios disponibles según día, franja horaria y equipamiento
+                  <p className="text-[10px] sm:text-[11px] text-slate-300 truncate">
+                    Encuentre consultorios disponibles según día, horario y equipamiento
                   </p>
                 </div>
               </div>
               <button
                 onClick={() => setIsFreeSlotFinderOpen(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors"
+                className="text-slate-400 hover:text-white p-1.5 rounded-lg transition-colors shrink-0"
               >
                 <span className="material-symbols-outlined text-xl">close</span>
               </button>
             </div>
 
+            {/* Cuerpo scrollable conjunto: Filtros + Resultados */}
+            <div className="flex-1 overflow-y-auto">
             {/* Formulario de Consulta / Filtros */}
-            <div className="p-6 bg-slate-50/70 border-b border-slate-200/80">
+            <div className="p-4 sm:p-6 bg-slate-50/70 border-b border-slate-200/80">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
                 {/* Día de la semana */}
                 <div>
@@ -3499,7 +4306,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                   </div>
 
                   {/* Duración mínima por tramo */}
-                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                  <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1">
                       <span className="material-symbols-outlined text-xs text-blue-600">timelapse</span>
                       Tiempo mínimo por consultorio:
@@ -3507,7 +4314,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                     <select
                       value={finderMinDurationMin}
                       onChange={e => setFinderMinDurationMin(Number(e.target.value))}
-                      className="px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-800 focus:outline-none focus:border-blue-500 cursor-pointer"
+                      className="px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-800 focus:outline-none focus:border-blue-500 cursor-pointer w-full sm:w-auto"
                     >
                       <option value={30}>Mínimo 30 minutos</option>
                       <option value={60}>Mínimo 1 hora</option>
@@ -3520,13 +4327,13 @@ export const ConsultingRoomsPage: React.FC = () => {
             </div>
 
             {/* Listado de Opciones y Resultados */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            <div className="p-4 sm:p-6 space-y-6">
               {/* SECCIÓN A: PAQUETES COMBINADOS CONTINUOS (MÚLTIPLES CONSULTORIOS) */}
               {finderSolutions.combinationPackages.length > 0 && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-bold text-purple-900 flex items-center gap-1.5 bg-purple-100/70 border border-purple-200 px-3 py-1.5 rounded-xl">
-                      <span className="material-symbols-outlined text-sm text-purple-700">inventory_2</span>
+                      <span className="material-symbols-outlined text-sm text-purple-700 shrink-0">inventory_2</span>
                       PAQUETES COMBINADOS (100% de la franja cubierta rotando de consultorio)
                     </span>
                     <span className="text-[11px] text-purple-700 font-semibold">
@@ -3538,11 +4345,11 @@ export const ConsultingRoomsPage: React.FC = () => {
                     {finderSolutions.combinationPackages.map(pkg => (
                       <div
                         key={pkg.id}
-                        className="bg-gradient-to-r from-purple-50/90 via-indigo-50/50 to-white rounded-2xl border-2 border-purple-200/90 p-4 shadow-sm relative overflow-hidden"
+                        className="bg-gradient-to-r from-purple-50/90 via-indigo-50/50 to-white rounded-2xl border-2 border-purple-200/90 p-3.5 sm:p-4 shadow-sm relative overflow-hidden"
                       >
                         <div className="flex items-start justify-between gap-3 mb-3 flex-wrap">
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <span className="text-[10px] bg-purple-600 text-white font-extrabold px-2 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1">
                                 <span className="material-symbols-outlined text-xs">auto_awesome</span>
                                 Paquete Sugerido
@@ -3558,11 +4365,11 @@ export const ConsultingRoomsPage: React.FC = () => {
 
                           {/* Botones de Reserva del Paquete Completo */}
                           {canEdit && (
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                               <button
                                 onClick={() => handleBookPackage(pkg, 'permanent')}
                                 disabled={saving}
-                                className="px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-purple-600/30 flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                                className="flex-1 sm:flex-initial justify-center px-3 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-purple-600/30 flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
                                 title="Fija todas las piernas del paquete en la grilla semanal para siempre"
                               >
                                 <span className="material-symbols-outlined text-sm">all_inclusive</span>
@@ -3571,7 +4378,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                               <button
                                 onClick={() => handleBookPackage(pkg, 'specific')}
                                 disabled={saving}
-                                className="px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-bold shadow-sm shadow-amber-500/30 flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                                className="flex-1 sm:flex-initial justify-center px-3 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-bold shadow-sm shadow-amber-500/30 flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
                                 title="Reserva todas las piernas del paquete para la fecha puntual seleccionada"
                               >
                                 <span className="material-symbols-outlined text-sm">event</span>
@@ -3663,8 +4470,8 @@ export const ConsultingRoomsPage: React.FC = () => {
                               className="w-3.5 h-3.5 rounded-full shrink-0"
                             />
                             <div>
-                              <div className="flex items-center gap-2">
-                                <h4 className="text-sm font-bold text-slate-900">{room.name}</h4>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h4 className="text-sm font-bold text-slate-900 whitespace-nowrap">{room.name}</h4>
                                 <span className="text-[11px] text-slate-500 font-medium">{room.sector}</span>
                                 {isFullyAvailable && (
                                   <span className="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-md flex items-center gap-0.5">
@@ -3717,7 +4524,7 @@ export const ConsultingRoomsPage: React.FC = () => {
 
                               {/* Botones de Acción de Reserva */}
                               {canEdit && (
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
                                   {/* Botón: Reservar Fijo Semanal (Para Siempre) */}
                                   <button
                                     onClick={() => {
@@ -3733,7 +4540,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                                       setIsFreeSlotFinderOpen(false);
                                       setIsScheduleModalOpen(true);
                                     }}
-                                    className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1 transition-all active:scale-95"
+                                    className="flex-1 sm:flex-initial justify-center px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1 transition-all active:scale-95"
                                     title="Asignar horario fijo semanal recurrente (plantilla)"
                                   >
                                     <span className="material-symbols-outlined text-xs">all_inclusive</span>
@@ -3757,7 +4564,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                                       setIsFreeSlotFinderOpen(false);
                                       setIsExceptionModalOpen(true);
                                     }}
-                                    className="px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1 transition-all active:scale-95"
+                                    className="flex-1 sm:flex-initial justify-center px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1 transition-all active:scale-95"
                                     title="Reservar solo para una fecha puntual de calendario"
                                   >
                                     <span className="material-symbols-outlined text-xs">event</span>
@@ -3774,10 +4581,11 @@ export const ConsultingRoomsPage: React.FC = () => {
                 )}
               </div>
             </div>
+            </div>
 
             {/* Pie con selector de fecha puntual rápida */}
-            <div className="px-6 py-3 bg-slate-100/70 border-t border-slate-200 flex items-center justify-between flex-wrap gap-2 text-xs">
-              <div className="flex items-center gap-2">
+            <div className="px-4 sm:px-6 py-3 bg-slate-100/70 border-t border-slate-200 flex items-center justify-between flex-wrap gap-2 text-xs shrink-0">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-[11px] font-semibold text-slate-600">Fecha para reservas puntuales:</span>
                 <input
                   type="date"
@@ -3788,7 +4596,7 @@ export const ConsultingRoomsPage: React.FC = () => {
               </div>
               <button
                 onClick={() => setIsFreeSlotFinderOpen(false)}
-                className="px-4 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl font-semibold transition-colors"
+                className="px-4 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-xl font-semibold transition-colors ml-auto sm:ml-0"
               >
                 Cerrar
               </button>
@@ -3799,21 +4607,21 @@ export const ConsultingRoomsPage: React.FC = () => {
 
       {/* ==================== MODAL: ASIGNAR / EDITAR HORARIO ==================== */}
       {isScheduleModalOpen && editingSchedule && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden animate-scaleIn">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md max-h-[92vh] flex flex-col overflow-hidden animate-scaleIn">
+            <div className="px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
               <h3 className="text-sm font-bold text-slate-900">
                 {editingSchedule.id ? 'Editar Franja Horaria' : 'Nueva Asignación de Horario'}
               </h3>
               <button
                 onClick={() => setIsScheduleModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600"
+                className="text-slate-400 hover:text-slate-600 p-1"
               >
                 <span className="material-symbols-outlined text-lg">close</span>
               </button>
             </div>
 
-            <form onSubmit={handleSaveSchedule} className="p-6 space-y-4">
+            <form onSubmit={handleSaveSchedule} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Consultorio *</label>
                 <select
@@ -3917,18 +4725,18 @@ export const ConsultingRoomsPage: React.FC = () => {
 
       {/* ==================== MODAL: CONSULTORIO ==================== */}
       {isRoomModalOpen && editingRoom && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden animate-scaleIn">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md max-h-[92vh] flex flex-col overflow-hidden animate-scaleIn">
+            <div className="px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
               <h3 className="text-sm font-bold text-slate-900">
                 {editingRoom.id ? 'Editar Consultorio' : 'Nuevo Consultorio'}
               </h3>
-              <button onClick={() => setIsRoomModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button onClick={() => setIsRoomModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">
                 <span className="material-symbols-outlined text-lg">close</span>
               </button>
             </div>
-            <form onSubmit={handleSaveRoom} className="p-6 space-y-4 max-h-[85vh] overflow-y-auto">
-              <div className="grid grid-cols-2 gap-3">
+            <form onSubmit={handleSaveRoom} className="p-4 sm:p-6 space-y-4 flex-1 overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Nombre *</label>
                   <input
@@ -4040,7 +4848,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                         handleAddEquipmentCatalogItem();
                       }
                     }}
-                    className="flex-1 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-blue-500"
+                    className="flex-1 min-w-0 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-blue-500"
                   />
                   <button
                     type="button"
@@ -4086,24 +4894,24 @@ export const ConsultingRoomsPage: React.FC = () => {
 
       {/* ==================== MODAL: REGISTRAR NOVEDAD / EXCEPCIÓN ==================== */}
       {isExceptionModalOpen && editingException && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md overflow-hidden animate-scaleIn">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className="material-symbols-outlined text-amber-600">event_busy</span>
-                <h3 className="text-sm font-bold text-slate-900">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-md max-h-[92vh] flex flex-col overflow-hidden animate-scaleIn">
+            <div className="px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="material-symbols-outlined text-amber-600 shrink-0">event_busy</span>
+                <h3 className="text-sm font-bold text-slate-900 truncate">
                   {editingException.id ? 'Editar Novedad de Calendario' : 'Registrar Vacaciones / Novedad'}
                 </h3>
               </div>
               <button
                 onClick={() => setIsExceptionModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600"
+                className="text-slate-400 hover:text-slate-600 p-1 shrink-0"
               >
                 <span className="material-symbols-outlined text-lg">close</span>
               </button>
             </div>
 
-            <form onSubmit={handleSaveException} className="p-6 space-y-4">
+            <form onSubmit={handleSaveException} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Tipo de Novedad *</label>
                 <select
@@ -4188,7 +4996,7 @@ export const ConsultingRoomsPage: React.FC = () => {
               </div>
 
               {/* Rango de Fechas */}
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Fecha Desde *</label>
                   <input
@@ -4221,7 +5029,7 @@ export const ConsultingRoomsPage: React.FC = () => {
 
               {/* Horario acotado opcional */}
               <div className="bg-slate-50/80 p-3 rounded-xl border border-slate-200/60">
-                <div className="flex items-center justify-between mb-2">
+                <div className="flex flex-wrap items-center justify-between gap-1 mb-2">
                   <span className="text-[11px] font-bold text-slate-700">Franja Horaria Específica (Opcional)</span>
                   <span className="text-[10px] text-slate-400">Si se deja vacío aplica a todo el día</span>
                 </div>
@@ -4259,7 +5067,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                 />
               </div>
 
-              <div className="pt-2 flex items-center justify-between gap-2 border-t border-slate-100">
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100">
                 {editingException.id ? (
                   <button
                     type="button"
@@ -4275,7 +5083,7 @@ export const ConsultingRoomsPage: React.FC = () => {
                   </button>
                 ) : <div />}
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 ml-auto">
                   <button
                     type="button"
                     onClick={() => setIsExceptionModalOpen(false)}
@@ -4297,17 +5105,17 @@ export const ConsultingRoomsPage: React.FC = () => {
         </div>
       )}
       {isProfModalOpen && editingProf && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-sm overflow-hidden animate-scaleIn">
-            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-sm max-h-[92vh] flex flex-col overflow-hidden animate-scaleIn">
+            <div className="px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
               <h3 className="text-sm font-bold text-slate-900">
                 {editingProf.id ? 'Editar Profesional' : 'Nuevo Profesional'}
               </h3>
-              <button onClick={() => setIsProfModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button onClick={() => setIsProfModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">
                 <span className="material-symbols-outlined text-lg">close</span>
               </button>
             </div>
-            <form onSubmit={handleSaveProf} className="p-6 space-y-4">
+            <form onSubmit={handleSaveProf} className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1">
               {/* Selector de Vinculación con Médico de la BD */}
               <div className="bg-blue-50/60 p-3 rounded-xl border border-blue-100">
                 <label className="block text-[11px] font-bold text-blue-900 mb-1 flex items-center gap-1.5">
