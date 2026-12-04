@@ -1645,6 +1645,14 @@ ipcMain.handle('globalapp-electron-login', async () => {
                 const tokenCookie = cookies.find((c) => c.name === 'token' && c.value);
                 if (!tokenCookie) return;
                 const now = Date.now() / 1000;
+                // Dar tiempo a que la SPA termine de guardar su estado tras el login
+                await new Promise((r) => setTimeout(r, 2000));
+                if (done || win.isDestroyed()) return;
+                let localStorageItems = [];
+                try {
+                    const raw = await win.webContents.executeJavaScript('JSON.stringify(Object.entries(localStorage))');
+                    localStorageItems = JSON.parse(raw || '[]').map(([name, value]) => ({ name, value }));
+                } catch { /* ignore */ }
                 const sameSiteMap = { strict: 'Strict', lax: 'Lax', no_restriction: 'None' };
                 const state = {
                     cookies: cookies.map((c) => ({
@@ -1657,7 +1665,7 @@ ipcMain.handle('globalapp-electron-login', async () => {
                         expires: c.expirationDate || -1,
                         ...(sameSiteMap[c.sameSite] ? { sameSite: sameSiteMap[c.sameSite] } : {})
                     })),
-                    origins: [],
+                    origins: [{ origin: 'https://er.globalapp.ar', localStorage: localStorageItems }],
                     saved_at: now,
                     login_at: now,
                     last_alive_at: now,

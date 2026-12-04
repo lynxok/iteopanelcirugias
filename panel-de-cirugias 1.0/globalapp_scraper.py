@@ -1285,6 +1285,38 @@ def _restore_globalapp_session(context, session_file: str, cloud_cookie: str = "
             with open(session_file, "r", encoding="utf-8") as sf:
                 state = json.load(sf)
             raw_cookies = state.get("cookies") or []
+            file_has_token = any(
+                str(c.get("name")) == "token" and c.get("value") and "globalapp.ar" in str(c.get("domain") or "")
+                for c in raw_cookies
+            )
+            if file_has_token:
+                # Quitar TODOS los token viejos del perfil (pueden estar en otro dominio, ej. .globalapp.ar
+                # inyectado desde cloud): si conviven dos, GlobalApp toma el vencido y redirige a /login.
+                try:
+                    keep = [c for c in existing if c.get("name") != "token"]
+                    context.clear_cookies()
+                    if keep:
+                        context.add_cookies(keep)
+                    existing = keep
+                except Exception as e:
+                    log(f"Aviso: no se pudieron limpiar tokens viejos: {e}")
+            # localStorage guardado (login en ventana Electron): se reinyecta en er.globalapp.ar
+            try:
+                ls_items = {}
+                for origin in state.get("origins") or []:
+                    if "globalapp.ar" in str(origin.get("origin") or ""):
+                        for it in origin.get("localStorage") or []:
+                            if it.get("name") is not None:
+                                ls_items[str(it["name"])] = str(it.get("value") or "")
+                if ls_items:
+                    context.add_init_script(
+                        "(() => { try { if (!location.hostname.endsWith('globalapp.ar')) return; const d = "
+                        + json.dumps(ls_items)
+                        + "; for (const k in d) localStorage.setItem(k, d[k]); } catch (e) {} })();"
+                    )
+                    log(f"Restaurados {len(ls_items)} item(s) de localStorage de GlobalApp.")
+            except Exception as e:
+                log(f"Aviso: no se pudo restaurar localStorage: {e}")
             to_add = []
             existing_keys = {(c.get("name"), c.get("domain"), c.get("path")) for c in existing}
             for c in raw_cookies:

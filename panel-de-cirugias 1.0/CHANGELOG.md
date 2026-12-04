@@ -1,5 +1,8 @@
 # CHANGELOG
 
+## v3.13.76 (2026-12-04)
+- **Fix sesión GlobalApp que se perdía tras el login en ventana Electron (`globalapp_scraper.py`, `main.cjs`)**: al restaurar la sesión se eliminan todos los `token` viejos del perfil de Playwright (convivían con el nuevo en otro dominio y GlobalApp tomaba el vencido) y se copia también el `localStorage` de la ventana de login.
+
 ## v3.13.75 (2026-12-04)
 - Re-publicación con login de GlobalApp en ventana Electron (`main.cjs`, `preload.cjs`) y scraper sin intentos en `/login`; la `v3.13.74` instalada antes no lo incluía.
 
