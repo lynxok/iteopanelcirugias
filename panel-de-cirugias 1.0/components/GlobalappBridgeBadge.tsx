@@ -4,8 +4,11 @@ import {
     GLOBALAPP_AUTH_STATE_EVENT,
     GLOBALAPP_BRIDGE_CONFIG_EVENT,
     GLOBALAPP_BRIDGE_ENABLED_KEY,
+    GLOBALAPP_BRIDGE_STATUS_ID,
+    GLOBALAPP_QUEUE_PENDING_STATUS,
     GlobalappAuthStatus,
     isLocalGlobalappBridgeEnabled,
+    parseBridgeStatusInfo,
     triggerGlobalappInteractiveLogin
 } from '../src/lib/globalappSync';
 
@@ -16,6 +19,7 @@ import {
 export const GlobalappBridgeBadge: React.FC = () => {
     const isElectron = !!(window as any).electronAPI?.runGlobalappScraper;
     const [online, setOnline] = useState<boolean | null>(null);
+    const [bridgeHostLabel, setBridgeHostLabel] = useState<string>('');
     const [pendingCount, setPendingCount] = useState<number>(0);
     const [localBridgeEnabled, setLocalBridgeEnabled] = useState<boolean>(() => isLocalGlobalappBridgeEnabled());
     const [authState, setAuthState] = useState<GlobalappAuthStatus>('ok');
@@ -30,21 +34,27 @@ export const GlobalappBridgeBadge: React.FC = () => {
                     supabase
                         .from('globalapp_bridge_status')
                         .select('id, last_seen, host_info')
-                        .in('id', ['default', 'auth_state']),
+                        .in('id', [GLOBALAPP_BRIDGE_STATUS_ID, 'auth_state']),
                     supabase
                         .from('globalapp_sync_queue')
                         .select('id', { count: 'exact', head: true })
-                        .eq('status', 'pending')
+                        .in('status', [GLOBALAPP_QUEUE_PENDING_STATUS, 'pending'])
                 ]);
                 if (!mounted) return;
-                const bridge = statusRows?.find((r: any) => r.id === 'default');
+                const bridge = statusRows?.find((r: any) => r.id === GLOBALAPP_BRIDGE_STATUS_ID);
                 const authRow = statusRows?.find((r: any) => r.id === 'auth_state');
+                const parsedBridge = parseBridgeStatusInfo(bridge?.host_info);
 
-                if (bridge?.last_seen) {
+                if (!parsedBridge.disconnected && bridge?.last_seen) {
                     const diffMs = Date.now() - new Date(bridge.last_seen).getTime();
                     setOnline(diffMs < 2 * 60 * 1000);
+                    const hostLabel = [parsedBridge.hostname, parsedBridge.version ? `v${parsedBridge.version}` : '']
+                        .filter(Boolean)
+                        .join(' ');
+                    setBridgeHostLabel(hostLabel);
                 } else {
                     setOnline(false);
+                    setBridgeHostLabel('');
                 }
 
                 if (authRow?.host_info) {
@@ -154,10 +164,10 @@ export const GlobalappBridgeBadge: React.FC = () => {
 
     const statusTooltip = isElectron && !localBridgeEnabled
         ? (online
-            ? 'Puente GlobalApp apagado en esta PC (delegado a PC Quirófano activa)'
+            ? `Puente GlobalApp apagado en esta PC (delegado a ${bridgeHostLabel || 'PC Quirófano activa'})`
             : 'Puente GlobalApp apagado en esta PC y sin PC Quirófano conectada')
         : (online
-            ? 'Puente GlobalApp (PC Electron) conectado'
+            ? `Puente GlobalApp conectado (${bridgeHostLabel || 'PC Electron'})`
             : 'Puente GlobalApp desconectado: las cirugías quedarán en cola hasta que se conecte');
 
     return (

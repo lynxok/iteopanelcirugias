@@ -2,11 +2,17 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { supabase } from '../../src/lib/supabase';
 import {
+    claimBridgeOwnership,
+    disconnectAllRemoteBridges,
     fetchGlobalappSessionStats,
     GLOBALAPP_AUTH_STATE_EVENT,
+    GLOBALAPP_BRIDGE_CONFIG_EVENT,
+    GLOBALAPP_BRIDGE_STATUS_ID,
+    GLOBALAPP_QUEUE_PENDING_STATUS,
     GlobalappAuthStatus,
     GlobalappSessionStats,
     isLocalGlobalappBridgeEnabled,
+    parseBridgeStatusInfo,
     setLocalGlobalappBridgeEnabled,
     syncLocalGlobalappBridgeFromAppConfig,
     triggerGlobalappInteractiveLogin
@@ -50,6 +56,7 @@ export const GlobalappBridgeTab: React.FC = () => {
     const [cloudSessionAt, setCloudSessionAt] = useState<string | null>(null);
     const [pendingCount, setPendingCount] = useState<number>(0);
     const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+    const [disconnectingRemote, setDisconnectingRemote] = useState<boolean>(false);
     const [statsDays, setStatsDays] = useState<number>(14);
     const [sessionStats, setSessionStats] = useState<GlobalappSessionStats | null>(null);
     const [feedback, setFeedback] = useState<{ text: string; type: 'success' | 'info' | 'error' } | null>(null);
@@ -61,14 +68,14 @@ export const GlobalappBridgeTab: React.FC = () => {
                 supabase
                     .from('globalapp_bridge_status')
                     .select('id, last_seen, host_info')
-                    .in('id', ['default', 'auth_state', 'cloud_session']),
+                    .in('id', [GLOBALAPP_BRIDGE_STATUS_ID, 'auth_state', 'cloud_session']),
                 supabase
                     .from('globalapp_sync_queue')
                     .select('id', { count: 'exact', head: true })
-                    .eq('status', 'pending'),
+                    .in('status', [GLOBALAPP_QUEUE_PENDING_STATUS, 'pending']),
                 fetchGlobalappSessionStats(daysOverride ?? statsDays)
             ]);
-            const bridge = statusRows?.find((r: any) => r.id === 'default') || null;
+            const bridge = statusRows?.find((r: any) => r.id === GLOBALAPP_BRIDGE_STATUS_ID) || null;
             const authRow = statusRows?.find((r: any) => r.id === 'auth_state');
             const cloudRow = statusRows?.find((r: any) => r.id === 'cloud_session');
 
@@ -105,8 +112,16 @@ export const GlobalappBridgeTab: React.FC = () => {
         const handleAuthEvent = () => {
             refreshBridgeStatus();
         };
+        const handleConfigEvent = () => {
+            if (isElectron) setEnabled(isLocalGlobalappBridgeEnabled());
+            refreshBridgeStatus();
+        };
         window.addEventListener(GLOBALAPP_AUTH_STATE_EVENT, handleAuthEvent);
-        return () => window.removeEventListener(GLOBALAPP_AUTH_STATE_EVENT, handleAuthEvent);
+        window.addEventListener(GLOBALAPP_BRIDGE_CONFIG_EVENT, handleConfigEvent);
+        return () => {
+            window.removeEventListener(GLOBALAPP_AUTH_STATE_EVENT, handleAuthEvent);
+            window.removeEventListener(GLOBALAPP_BRIDGE_CONFIG_EVENT, handleConfigEvent);
+        };
     }, [isElectron, refreshBridgeStatus]);
 
     const handleToggle = async () => {
@@ -115,11 +130,17 @@ export const GlobalappBridgeTab: React.FC = () => {
         setSaving(true);
         setEnabled(nextVal);
         try {
+            if (nextVal) {
+                await claimBridgeOwnership();
+            }
             await setLocalGlobalappBridgeEnabled(nextVal);
+            if (!nextVal) {
+                await disconnectAllRemoteBridges();
+            }
             setFeedback({
                 text: nextVal
-                    ? 'Puente GlobalApp ACTIVADO en esta PC. Ya escucha solicitudes de tablets y web.'
-                    : 'Puente GlobalApp DESACTIVADO en esta PC. No abrirá Chrome ni tomará trabajos de la cola.',
+                    ? 'Puente GlobalApp ACTIVADO exclusivamente en esta PC. Cualquier otra PC puente v3.13.73+ queda apagada.'
+                    : 'Puente GlobalApp DESACTIVADO en esta PC.',
                 type: nextVal ? 'success' : 'info'
             });
             setTimeout(() => {
@@ -128,6 +149,29 @@ export const GlobalappBridgeTab: React.FC = () => {
             setTimeout(() => setFeedback(null), 4500);
         } finally {
             setSaving(false);
+        }
+    };
+
+    const handleDisconnectAll = async () => {
+        if (disconnectingRemote) return;
+        if (!window.confirm('¿Desconectar todas las PCs puente GlobalApp activas en la red? Luego podés volver a activar el switch solo en la PC de Quirófano.')) {
+            return;
+        }
+        setDisconnectingRemote(true);
+        try {
+            await disconnectAllRemoteBridges();
+            if (isElectron) {
+                await setLocalGlobalappBridgeEnabled(false);
+                setEnabled(false);
+            }
+            setFeedback({
+                text: 'Se envió la orden de desconexión a todas las PCs puente. Activá el switch solo en la PC de Quirófano.',
+                type: 'info'
+            });
+            setTimeout(() => refreshBridgeStatus(), 800);
+            setTimeout(() => setFeedback(null), 5000);
+        } finally {
+            setDisconnectingRemote(false);
         }
     };
 
@@ -158,8 +202,11 @@ export const GlobalappBridgeTab: React.FC = () => {
         }
     };
 
+    const parsedBridgeInfo = parseBridgeStatusInfo(bridgeStatus?.host_info);
     const isRemoteOnline = Boolean(
-        bridgeStatus?.last_seen && Date.now() - new Date(bridgeStatus.last_seen).getTime() < 2 * 60 * 1000
+        !parsedBridgeInfo.disconnected &&
+        bridgeStatus?.last_seen &&
+        Date.now() - new Date(bridgeStatus.last_seen).getTime() < 2 * 60 * 1000
     );
 
     const hasFreshCloudSession = Boolean(
@@ -320,22 +367,33 @@ export const GlobalappBridgeTab: React.FC = () => {
                     </div>
 
                     <div className="pt-2 border-t border-slate-100 space-y-3">
-                        <div className="flex items-center justify-between">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                             <h4 className="text-xs font-black text-slate-500 uppercase tracking-widest">
                                 Estado Global del Puente (Red ITEO)
                             </h4>
-                            <button
-                                type="button"
-                                onClick={() => refreshBridgeStatus()}
-                                disabled={loadingStatus}
-                                className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 flex items-center gap-1.5 disabled:opacity-50"
-                            >
-                                <span className="material-symbols-outlined text-sm">refresh</span>
-                                {loadingStatus ? 'Consultando...' : 'Actualizar'}
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={handleDisconnectAll}
+                                    disabled={disconnectingRemote}
+                                    className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 text-xs font-bold text-rose-700 hover:bg-rose-100 flex items-center gap-1.5 disabled:opacity-50"
+                                >
+                                    <span className="material-symbols-outlined text-sm">link_off</span>
+                                    {disconnectingRemote ? 'Desconectando...' : 'Desconectar todas las PCs'}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => refreshBridgeStatus()}
+                                    disabled={loadingStatus}
+                                    className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 flex items-center gap-1.5 disabled:opacity-50"
+                                >
+                                    <span className="material-symbols-outlined text-sm">refresh</span>
+                                    {loadingStatus ? 'Consultando...' : 'Actualizar'}
+                                </button>
+                            </div>
                         </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
                             <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
                                 <span className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
                                     Puente activo en red
@@ -347,10 +405,21 @@ export const GlobalappBridgeTab: React.FC = () => {
 
                             <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
                                 <span className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                                    PC Conectada
+                                </span>
+                                <span className="font-bold text-slate-700 block truncate" title={parsedBridgeInfo.hostname || ''}>
+                                    {isRemoteOnline && parsedBridgeInfo.hostname
+                                        ? `${parsedBridgeInfo.hostname}${parsedBridgeInfo.username ? ` (${parsedBridgeInfo.username})` : ''}${parsedBridgeInfo.version ? ` · v${parsedBridgeInfo.version}` : ''}`
+                                        : 'Ninguna'}
+                                </span>
+                            </div>
+
+                            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                                <span className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
                                     Último latido
                                 </span>
                                 <span className="font-bold text-slate-700">
-                                    {bridgeStatus?.last_seen
+                                    {!parsedBridgeInfo.disconnected && bridgeStatus?.last_seen
                                         ? new Date(bridgeStatus.last_seen).toLocaleString('es-AR')
                                         : 'Sin registros'}
                                 </span>

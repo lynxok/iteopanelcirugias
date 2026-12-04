@@ -42,6 +42,20 @@ try {
     console.error('Error al leer app-config.json:', e);
 }
 
+function getOrCreateBridgeInstanceId() {
+    if (appConfig.bridgeInstanceId) return appConfig.bridgeInstanceId;
+    try {
+        const { randomUUID } = require('crypto');
+        appConfig.bridgeInstanceId = randomUUID();
+    } catch {
+        appConfig.bridgeInstanceId = `${os.hostname()}-${Date.now()}`;
+    }
+    try {
+        fs.writeFileSync(configPath, JSON.stringify(appConfig, null, 2), 'utf8');
+    } catch (e) {}
+    return appConfig.bridgeInstanceId;
+}
+
 // Handlers de IPC para preferencias
 ipcMain.handle('set-app-preference', (event, key, value) => {
     appConfig[key] = value;
@@ -800,9 +814,14 @@ ipcMain.handle('install-dependencies', async (event) => {
 });
 
 ipcMain.handle('get-app-info', () => {
+    let username = '';
+    try { username = os.userInfo().username; } catch {}
     return {
         version: app.getVersion(),
-        isElectron: true
+        isElectron: true,
+        hostname: os.hostname(),
+        username,
+        bridgeInstanceId: getOrCreateBridgeInstanceId()
     };
 });
 

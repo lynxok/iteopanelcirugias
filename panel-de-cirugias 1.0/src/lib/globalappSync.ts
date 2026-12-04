@@ -3,6 +3,131 @@ import { supabase } from './supabase';
 export const GLOBALAPP_BRIDGE_ENABLED_KEY = 'globalapp_bridge_enabled';
 export const GLOBALAPP_BRIDGE_CONFIG_EVENT = 'globalapp-bridge-config-changed';
 export const GLOBALAPP_AUTH_STATE_EVENT = 'globalapp-auth-state-changed';
+export const GLOBALAPP_BRIDGE_STATUS_ID = 'bridge_v2';
+export const GLOBALAPP_BRIDGE_OWNER_ID = 'bridge_owner';
+export const GLOBALAPP_QUEUE_PENDING_STATUS = 'pending_v2';
+export const GLOBALAPP_BRIDGE_SYNC_EVENT = 'RUN_GLOBALAPP_SYNC_V2';
+export const GLOBALAPP_BRIDGE_OWNER_EVENT = 'BRIDGE_OWNER_CHANGED';
+
+export interface GlobalappBridgeHostMeta {
+    version: string;
+    hostname: string;
+    username: string;
+    instanceId: string;
+    ua?: string;
+    disconnected?: boolean;
+}
+
+export async function getLocalBridgeHostMeta(): Promise<GlobalappBridgeHostMeta> {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 100) : '';
+    try {
+        const electronAPI = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+        if (electronAPI?.getAppInfo) {
+            const info = await electronAPI.getAppInfo();
+            return {
+                version: String(info?.version || ''),
+                hostname: String(info?.hostname || ''),
+                username: String(info?.username || ''),
+                instanceId: String(info?.bridgeInstanceId || ''),
+                ua
+            };
+        }
+    } catch {
+        // fallback
+    }
+    return { version: '', hostname: '', username: '', instanceId: '', ua };
+}
+
+export function parseBridgeStatusInfo(hostInfo?: string | null): GlobalappBridgeHostMeta {
+    if (!hostInfo) return { version: '', hostname: '', username: '', instanceId: '' };
+    try {
+        const parsed = JSON.parse(hostInfo);
+        if (parsed && typeof parsed === 'object') {
+            return {
+                version: String(parsed.version || ''),
+                hostname: String(parsed.hostname || ''),
+                username: String(parsed.username || ''),
+                instanceId: String(parsed.instanceId || ''),
+                ua: parsed.ua ? String(parsed.ua) : undefined,
+                disconnected: Boolean(parsed.disconnected)
+            };
+        }
+    } catch {
+        // legacy UA string
+    }
+    return { version: '', hostname: '', username: '', instanceId: '', ua: hostInfo };
+}
+
+/** Claims exclusive ownership of the v2 GlobalApp bridge for this Electron PC and instructs any other v3.13.73+ PCs to turn OFF. */
+export async function claimBridgeOwnership(): Promise<void> {
+    const meta = await getLocalBridgeHostMeta();
+    if (!meta.instanceId) return;
+    try {
+        await supabase.from('globalapp_bridge_status').upsert([
+            {
+                id: GLOBALAPP_BRIDGE_OWNER_ID,
+                last_seen: new Date().toISOString(),
+                host_info: JSON.stringify({
+                    ownerInstanceId: meta.instanceId,
+                    hostname: meta.hostname,
+                    username: meta.username,
+                    version: meta.version,
+                    updated_at: new Date().toISOString()
+                })
+            },
+            {
+                id: GLOBALAPP_BRIDGE_STATUS_ID,
+                last_seen: new Date().toISOString(),
+                host_info: JSON.stringify(meta)
+            }
+        ], { onConflict: 'id' });
+    } catch (err) {
+        console.warn('[GlobalappBridge] Error reclamando ownership del puente:', err);
+    }
+    try {
+        const channel = supabase.channel('globalapp-sync-bridge');
+        await channel.send({
+            type: 'broadcast',
+            event: GLOBALAPP_BRIDGE_OWNER_EVENT,
+            payload: { ownerInstanceId: meta.instanceId, hostname: meta.hostname }
+        });
+    } catch {
+        // non-fatal
+    }
+}
+
+/** Remotely disables all active v3.13.73+ GlobalApp bridge PCs so the operator can re-enable only the desired PC. */
+export async function disconnectAllRemoteBridges(): Promise<void> {
+    try {
+        await supabase.from('globalapp_bridge_status').upsert([
+            {
+                id: GLOBALAPP_BRIDGE_OWNER_ID,
+                last_seen: new Date().toISOString(),
+                host_info: JSON.stringify({
+                    ownerInstanceId: null,
+                    cleared_at: new Date().toISOString()
+                })
+            },
+            {
+                id: GLOBALAPP_BRIDGE_STATUS_ID,
+                last_seen: new Date(0).toISOString(),
+                host_info: JSON.stringify({ disconnected: true })
+            }
+        ], { onConflict: 'id' });
+    } catch (err) {
+        console.warn('[GlobalappBridge] Error desconectando puentes remotos:', err);
+    }
+    try {
+        const channel = supabase.channel('globalapp-sync-bridge');
+        await channel.send({
+            type: 'broadcast',
+            event: GLOBALAPP_BRIDGE_OWNER_EVENT,
+            payload: { ownerInstanceId: null }
+        });
+    } catch {
+        // non-fatal
+    }
+}
 
 export type GlobalappAuthStatus = 'ok' | 'auth_required';
 
@@ -688,7 +813,7 @@ export async function logGlobalappAudit({
     }
 }
 
-/** Persists a sync job into globalapp_sync_queue for atomic single-PC claim and notifies active bridges via broadcast. */
+/** Persists a sync job into globalapp_sync_queue (v2 isolated from legacy v3.13.71 PCs) and notifies active bridges via broadcast. */
 async function enqueueAndNotifyBridge({
     surgeryId,
     action,
@@ -714,7 +839,7 @@ async function enqueueAndNotifyBridge({
                 surgery_id: surgeryId,
                 action,
                 payload,
-                status: 'pending'
+                status: GLOBALAPP_QUEUE_PENDING_STATUS
             })
             .select('id')
             .maybeSingle();
@@ -729,12 +854,15 @@ async function enqueueAndNotifyBridge({
     try {
         const { data: bridgeRow } = await supabase
             .from('globalapp_bridge_status')
-            .select('last_seen')
-            .eq('id', 'default')
+            .select('last_seen, host_info')
+            .eq('id', GLOBALAPP_BRIDGE_STATUS_ID)
             .maybeSingle();
-        bridgeOnline = bridgeRow?.last_seen
-            ? (Date.now() - new Date(bridgeRow.last_seen).getTime()) < 3 * 60 * 1000
-            : false;
+        const parsedInfo = parseBridgeStatusInfo(bridgeRow?.host_info);
+        bridgeOnline = Boolean(
+            !parsedInfo.disconnected &&
+            bridgeRow?.last_seen &&
+            (Date.now() - new Date(bridgeRow.last_seen).getTime()) < 3 * 60 * 1000
+        );
     } catch {
         // Fallback: still attempt broadcast if queue insert failed
     }
@@ -744,7 +872,7 @@ async function enqueueAndNotifyBridge({
             const channel = supabase.channel('globalapp-sync-bridge');
             await channel.send({
                 type: 'broadcast',
-                event: 'RUN_GLOBALAPP_SYNC',
+                event: GLOBALAPP_BRIDGE_SYNC_EVENT,
                 payload: {
                     requestId,
                     queueId,

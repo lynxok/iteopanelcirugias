@@ -1,13 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { supabase } from '../src/lib/supabase';
 import {
+    getLocalBridgeHostMeta,
     GLOBALAPP_AUTH_STATE_EVENT,
     GLOBALAPP_BRIDGE_CONFIG_EVENT,
     GLOBALAPP_BRIDGE_ENABLED_KEY,
+    GLOBALAPP_BRIDGE_OWNER_EVENT,
+    GLOBALAPP_BRIDGE_OWNER_ID,
+    GLOBALAPP_BRIDGE_STATUS_ID,
+    GLOBALAPP_BRIDGE_SYNC_EVENT,
+    GLOBALAPP_QUEUE_PENDING_STATUS,
     isLocalGlobalappBridgeEnabled,
     logGlobalappAudit,
     runLocalGlobalappScraper,
     setGlobalappAuthState,
+    setLocalGlobalappBridgeEnabled,
     syncLocalGlobalappBridgeFromAppConfig
 } from '../src/lib/globalappSync';
 
@@ -78,10 +85,31 @@ export const GlobalappBackgroundController: React.FC = () => {
 
         const upsertHeartbeat = async () => {
             try {
+                const meta = await getLocalBridgeHostMeta();
+                // Check remote bridge ownership: if explicitly cleared (null) or claimed by another PC, turn OFF locally
+                if (meta.instanceId) {
+                    const { data: ownerRow } = await supabase
+                        .from('globalapp_bridge_status')
+                        .select('host_info')
+                        .eq('id', GLOBALAPP_BRIDGE_OWNER_ID)
+                        .maybeSingle();
+                    if (ownerRow?.host_info) {
+                        try {
+                            const ownerInfo = JSON.parse(ownerRow.host_info);
+                            if ('ownerInstanceId' in ownerInfo && ownerInfo.ownerInstanceId !== meta.instanceId) {
+                                console.warn('[GlobalappBridge] Puente desactivado por control remoto / cambio de PC activa.');
+                                await setLocalGlobalappBridgeEnabled(false);
+                                return;
+                            }
+                        } catch {
+                            // ignore parse errors
+                        }
+                    }
+                }
                 await supabase.from('globalapp_bridge_status').upsert({
-                    id: 'default',
+                    id: GLOBALAPP_BRIDGE_STATUS_ID,
                     last_seen: new Date().toISOString(),
-                    host_info: navigator.userAgent.slice(0, 120)
+                    host_info: JSON.stringify(meta)
                 }, { onConflict: 'id' });
             } catch {
                 // ignore heartbeat errors
@@ -117,7 +145,7 @@ export const GlobalappBackgroundController: React.FC = () => {
                     await supabase
                         .from('globalapp_sync_queue')
                         .update({
-                            status: res?.success ? 'done' : (keepPendingForAuth ? 'pending' : 'error'),
+                            status: res?.success ? 'done' : (keepPendingForAuth ? GLOBALAPP_QUEUE_PENDING_STATUS : 'error'),
                             last_error: res?.success ? null : (res?.error || 'Error desconocido'),
                             updated_at: new Date().toISOString()
                         })
@@ -212,7 +240,7 @@ export const GlobalappBackgroundController: React.FC = () => {
                 const { data: pending } = await supabase
                     .from('globalapp_sync_queue')
                     .select('*')
-                    .eq('status', 'pending')
+                    .in('status', [GLOBALAPP_QUEUE_PENDING_STATUS, 'pending'])
                     .order('created_at', { ascending: true })
                     .limit(5);
 
@@ -221,13 +249,13 @@ export const GlobalappBackgroundController: React.FC = () => {
                 for (const item of pending) {
                     if (isRunningRef.current || authBlockedRef.current) break;
 
-                    // Atomic claim: only one Electron PC can transition status from 'pending' -> 'processing'
+                    // Atomic claim: only one Electron PC can transition status from pending_v2/pending -> processing
                     const nextAttempts = (item.attempts || 0) + 1;
                     const { data: claimed } = await supabase
                         .from('globalapp_sync_queue')
                         .update({ status: 'processing', attempts: nextAttempts, updated_at: new Date().toISOString() })
                         .eq('id', item.id)
-                        .eq('status', 'pending')
+                        .in('status', [GLOBALAPP_QUEUE_PENDING_STATUS, 'pending'])
                         .select('*')
                         .maybeSingle();
 
@@ -261,52 +289,61 @@ export const GlobalappBackgroundController: React.FC = () => {
         const heartbeatTimer = setInterval(upsertHeartbeat, 60_000);
         const queueTimer = setInterval(processQueue, 30_000);
 
-        channel
-            .on('broadcast', { event: 'RUN_GLOBALAPP_SYNC' }, async (msg) => {
-                const { requestId, queueId, syncPayload } = msg.payload || {};
-                if (!syncPayload || !syncPayload.surgeryId) return;
+        const handleBroadcastSync = async (msg: any) => {
+            const { requestId, queueId, syncPayload } = msg.payload || {};
+            if (!syncPayload || !syncPayload.surgeryId) return;
 
-                if (queueId) {
-                    // If this PC is already busy or awaiting manual auth, leave pending in queue
-                    if (isRunningRef.current || authBlockedRef.current) return;
+            if (queueId) {
+                if (isRunningRef.current || authBlockedRef.current) return;
 
-                    const { data: claimed } = await supabase
-                        .from('globalapp_sync_queue')
-                        .update({ status: 'processing', attempts: 1, updated_at: new Date().toISOString() })
-                        .eq('id', queueId)
-                        .eq('status', 'pending')
-                        .select('*')
-                        .maybeSingle();
+                const { data: claimed } = await supabase
+                    .from('globalapp_sync_queue')
+                    .update({ status: 'processing', attempts: 1, updated_at: new Date().toISOString() })
+                    .eq('id', queueId)
+                    .in('status', [GLOBALAPP_QUEUE_PENDING_STATUS, 'pending'])
+                    .select('*')
+                    .maybeSingle();
 
-                    if (!claimed) return; // Already claimed by another PC
-
-                    await executeClaimedSync({
-                        queueId: claimed.id,
-                        attempts: claimed.attempts || 1,
-                        requestId,
-                        syncPayload: claimed.payload || syncPayload,
-                        sourceLabel: 'Puente Globalapp (Tablet -> PC)'
-                    });
-                    return;
-                }
-
-                // Legacy fallback for broadcasts without queueId
-                if (requestId && processedRequestsRef.current.has(requestId)) {
-                    return;
-                }
-                if (requestId) {
-                    processedRequestsRef.current.add(requestId);
-                }
-
-                while (isRunningRef.current) {
-                    await new Promise((r) => setTimeout(r, 1500));
-                }
+                if (!claimed) return;
 
                 await executeClaimedSync({
+                    queueId: claimed.id,
+                    attempts: claimed.attempts || 1,
                     requestId,
-                    syncPayload,
+                    syncPayload: claimed.payload || syncPayload,
                     sourceLabel: 'Puente Globalapp (Tablet -> PC)'
                 });
+                return;
+            }
+
+            if (requestId && processedRequestsRef.current.has(requestId)) {
+                return;
+            }
+            if (requestId) {
+                processedRequestsRef.current.add(requestId);
+            }
+
+            while (isRunningRef.current) {
+                await new Promise((r) => setTimeout(r, 1500));
+            }
+
+            await executeClaimedSync({
+                requestId,
+                syncPayload,
+                sourceLabel: 'Puente Globalapp (Tablet -> PC)'
+            });
+        };
+
+        channel
+            .on('broadcast', { event: GLOBALAPP_BRIDGE_SYNC_EVENT }, handleBroadcastSync)
+            .on('broadcast', { event: 'RUN_GLOBALAPP_SYNC' }, handleBroadcastSync)
+            .on('broadcast', { event: GLOBALAPP_BRIDGE_OWNER_EVENT }, async (msg: any) => {
+                const targetOwner = msg?.payload?.ownerInstanceId;
+                const meta = await getLocalBridgeHostMeta();
+                if (meta.instanceId && targetOwner !== meta.instanceId) {
+                    console.warn('[GlobalappBridge] Desconectado por cambio de dueño remoto:', targetOwner);
+                    await setLocalGlobalappBridgeEnabled(false);
+                }
             })
             .subscribe();
 
