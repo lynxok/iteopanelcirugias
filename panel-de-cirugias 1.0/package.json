@@ -1,7 +1,7 @@
 {
   "name": "panel-de-cirugias",
   "private": true,
-  "version": "3.13.76",
+  "version": "3.13.77",
   "type": "module",
   "main": "main.cjs",
   "scripts": {

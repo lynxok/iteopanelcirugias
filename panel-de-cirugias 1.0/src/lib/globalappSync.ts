@@ -599,6 +599,17 @@ export async function setLocalGlobalappBridgeEnabled(enabled: boolean): Promise<
     }
 }
 
+/** Exclusively enables this Electron PC as the active GlobalApp bridge, or disables all remote bridges when turned off. */
+export async function toggleExclusiveLocalGlobalappBridge(enabled: boolean): Promise<void> {
+    if (enabled) {
+        await claimBridgeOwnership();
+    }
+    await setLocalGlobalappBridgeEnabled(enabled);
+    if (!enabled) {
+        await disconnectAllRemoteBridges();
+    }
+}
+
 /** Syncs localStorage with Electron app-config.json so the setting survives cache clears and dev/prod origins. */
 export async function syncLocalGlobalappBridgeFromAppConfig(): Promise<boolean> {
     try {
@@ -1252,4 +1263,131 @@ export async function triggerGlobalappSync(
         delegatedDescription: `Sincronización Globalapp (${action.toUpperCase()}) delegada a PC Quirófano para ${payload.patientName} (DNI ${payload.patientDni}).`,
         queuedDescription: `Sincronización Globalapp (${action.toUpperCase()}) encolada para ${payload.patientName} (DNI ${payload.patientDni}): Cloud no disponible, esperando puente Electron.`
     });
+}
+
+export interface GlobalappStartReadiness {
+    ready: boolean;
+    reason?: 'bridge_offline' | 'auth_required' | 'session_expired';
+    bridgeHost: string;
+    message: string;
+}
+
+function decodeJwtExpMs(cookieStr: string): number | null {
+    const match = cookieStr.match(/token=([^;\s]+)/);
+    const jwt = match?.[1];
+    if (!jwt) return null;
+    const parts = jwt.split('.');
+    if (parts.length < 2) return null;
+    try {
+        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+        const payload = JSON.parse(atob(padded));
+        return typeof payload?.exp === 'number' ? payload.exp * 1000 : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Verifies that the GlobalApp bridge is online and has an active, non-expired session
+ * before allowing a surgery to be started.
+ */
+export async function checkGlobalappReadyForStart(): Promise<GlobalappStartReadiness> {
+    const fallbackHost = 'la computadora habilitada';
+    try {
+        const { data: rows, error } = await supabase
+            .from('globalapp_bridge_status')
+            .select('id, last_seen, host_info')
+            .in('id', [GLOBALAPP_BRIDGE_STATUS_ID, 'auth_state', 'cloud_session', 'bridge_owner']);
+
+        if (error) {
+            return {
+                ready: false,
+                reason: 'bridge_offline',
+                bridgeHost: fallbackHost,
+                message: `No se puede iniciar la cirugía: no se pudo verificar el estado de GlobalApp (${error.message}).\n\nDebe iniciar sesión en GlobalApp desde la computadora habilitada para tal fin (${fallbackHost}) y luego volver a intentar.`
+            };
+        }
+
+        const bridgeRow = rows?.find((r: any) => r.id === GLOBALAPP_BRIDGE_STATUS_ID);
+        const authRow = rows?.find((r: any) => r.id === 'auth_state');
+        const cloudRow = rows?.find((r: any) => r.id === 'cloud_session');
+        const ownerRow = rows?.find((r: any) => r.id === 'bridge_owner');
+
+        const parsedBridge = parseBridgeStatusInfo(bridgeRow?.host_info);
+        let ownerHost = '';
+        if (ownerRow?.host_info) {
+            try {
+                ownerHost = JSON.parse(ownerRow.host_info)?.hostname || '';
+            } catch {
+                ownerHost = '';
+            }
+        }
+        const bridgeHost = parsedBridge.hostname || ownerHost || fallbackHost;
+
+        const bridgeOnline = Boolean(
+            bridgeRow?.last_seen &&
+            !parsedBridge.disconnected &&
+            Date.now() - new Date(bridgeRow.last_seen).getTime() < 2 * 60 * 1000
+        );
+
+        if (!bridgeOnline) {
+            return {
+                ready: false,
+                reason: 'bridge_offline',
+                bridgeHost,
+                message: `No se puede iniciar la cirugía: GlobalApp debe estar online y con sesión activa (el puente está desconectado).\n\nDebe iniciar sesión en GlobalApp desde la computadora habilitada para tal fin (${bridgeHost}) y luego volver a intentar.`
+            };
+        }
+
+        if (authRow?.host_info) {
+            try {
+                const parsedAuth = JSON.parse(authRow.host_info);
+                if (parsedAuth?.status === 'auth_required') {
+                    return {
+                        ready: false,
+                        reason: 'auth_required',
+                        bridgeHost,
+                        message: `No se puede iniciar la cirugía: GlobalApp requiere iniciar sesión.\n\nDebe iniciar sesión en GlobalApp desde la computadora habilitada para tal fin (${bridgeHost}) y luego volver a intentar.`
+                    };
+                }
+            } catch {
+                // ignore malformed auth_state
+            }
+        }
+
+        let sessionValid = false;
+        if (cloudRow?.host_info) {
+            try {
+                const parsedCloud = JSON.parse(cloudRow.host_info);
+                const cookieStr = typeof parsedCloud?.cookie === 'string' ? parsedCloud.cookie : '';
+                const expMs = cookieStr ? decodeJwtExpMs(cookieStr) : null;
+                if (expMs !== null) {
+                    sessionValid = expMs > Date.now() + 60_000;
+                } else if (cloudRow.last_seen) {
+                    sessionValid = Date.now() - new Date(cloudRow.last_seen).getTime() < 55 * 60 * 1000;
+                }
+            } catch {
+                sessionValid = false;
+            }
+        }
+
+        if (!sessionValid) {
+            return {
+                ready: false,
+                reason: 'session_expired',
+                bridgeHost,
+                message: `No se puede iniciar la cirugía: la sesión de GlobalApp está vencida o no iniciada.\n\nDebe iniciar sesión en GlobalApp desde la computadora habilitada para tal fin (${bridgeHost}) y luego volver a intentar.`
+            };
+        }
+
+        return { ready: true, bridgeHost, message: '' };
+    } catch {
+        return {
+            ready: false,
+            reason: 'bridge_offline',
+            bridgeHost: fallbackHost,
+            message: `No se puede iniciar la cirugía: GlobalApp debe estar online y con sesión activa.\n\nDebe iniciar sesión en GlobalApp desde la computadora habilitada para tal fin (${fallbackHost}) y luego volver a intentar.`
+        };
+    }
 }

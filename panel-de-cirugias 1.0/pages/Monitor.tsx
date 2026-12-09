@@ -4,7 +4,7 @@ import { supabase } from '../src/lib/supabase';
 import ProgressBar from '../components/ProgressBar';
 import { OperatingRoom, SurgeryStatus } from '../types';
 import { useAuth } from '../src/lib/AuthContext';
-import { triggerGlobalappSync } from '../src/lib/globalappSync';
+import { checkGlobalappReadyForStart, triggerGlobalappSync } from '../src/lib/globalappSync';
 import { useSurgeryForm } from '../src/lib/SurgeryFormContext';
 import StartSurgeryValidationModal, { isLocalAnesthesiaType, ValidatedTeamData } from '../components/StartSurgeryValidationModal';
 
@@ -375,7 +375,14 @@ const Monitor: React.FC = () => {
                 }
             }
 
-            // 2. Open team validation modal before starting & syncing with GlobalApp
+            // 2. Verify GlobalApp is online & authenticated before starting
+            const gaStatus = await checkGlobalappReadyForStart();
+            if (!gaStatus.ready) {
+                alert(`⛔ ${gaStatus.message}`);
+                return;
+            }
+
+            // 3. Open team validation modal before starting & syncing with GlobalApp
             setPendingStart({ surgery, roomId });
         } catch (err) {
             console.error('Error preparing surgery start:', err);
@@ -391,6 +398,12 @@ const Monitor: React.FC = () => {
 
         try {
             setStartingSurgery(true);
+            const gaStatus = await checkGlobalappReadyForStart();
+            if (!gaStatus.ready) {
+                alert(`⛔ ${gaStatus.message}`);
+                return;
+            }
+
             const now = new Date();
             const timeStr = now.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: 'America/Argentina/Buenos_Aires' });
 
