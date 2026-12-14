@@ -542,6 +542,7 @@ def relevar_cirugias(payload):
                 log(f"  Aviso al consultar protocolo quirúrgico #{np}: {e}")
 
         # Fallback por internación / paciente si no apareció protocolo por numero_parte
+        pac_id = (pac or {}).get("id")
         if not protocolo_parts and (idint or pac_id):
             try:
                 or_filters = []
@@ -568,7 +569,7 @@ def relevar_cirugias(payload):
         # Fallback en campos de texto del propio objeto parte
         if not protocolo_parts:
             for field_name in ("protocolo", "protocolo_quirurgico", "descripcion_quirurgica", "observaciones"):
-                raw_val = str(parte.get(field_name) or "").strip()
+                raw_val = str(p.get(field_name) or "").strip()
                 if raw_val:
                     protocolo_parts.append(raw_val)
                     log(f"  [Fallback Parte] Protocolo recuperado desde '{field_name}' para parte #{np}")
