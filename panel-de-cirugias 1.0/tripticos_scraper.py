@@ -161,6 +161,28 @@ def _build_globalapp_opener(token_cookie: str = ""):
     return opener, cj
 
 
+def _ga_get_json(opener, url: str, retries: int = 3, base_delay: float = 2.0):
+    """GET JSON a GlobalApp con reintento y backoff ante HTTP 429 / 502 / 503 / 504 o timeout."""
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url)
+            return json.loads(opener.open(req, timeout=20).read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            if he.code in (429, 502, 503, 504) and attempt < retries:
+                wait_s = base_delay * (2 ** attempt)
+                log(f"  [Retry {attempt + 1}/{retries}] GlobalApp HTTP {he.code}, esperando {wait_s:.0f}s...")
+                time.sleep(wait_s)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError) as ue:
+            if attempt < retries:
+                wait_s = base_delay * (2 ** attempt)
+                log(f"  [Retry {attempt + 1}/{retries}] Error de red/timeout GlobalApp ({ue}), esperando {wait_s:.0f}s...")
+                time.sleep(wait_s)
+                continue
+            raise
+
+
 def login_globalapp(email, password):
     opener, cj = _build_globalapp_opener()
     login_data = json.dumps({
@@ -405,8 +427,7 @@ def relevar_cirugias(payload):
                 f_int = urllib.parse.quote(json.dumps({"id": idint}))
                 inc_int = urllib.parse.quote(json.dumps([{"model": "paciente"}, {"model": "cobertura"}, {"model": "planCobertura"}]))
                 url_int = f"https://api.er.globalapp.ar/api/internaciones/get-all?filters={f_int}&includes={inc_int}&pageSize=1&page=1"
-                req_int = urllib.request.Request(url_int)
-                int_resp = json.loads(opener.open(req_int).read().decode("utf-8"))
+                int_resp = _ga_get_json(opener, url_int)
                 int_rows = int_resp.get("rows", [])
                 if int_rows:
                     first_int = int_rows[0]
@@ -419,8 +440,7 @@ def relevar_cirugias(payload):
                 f_int_pac = urllib.parse.quote(json.dumps({"idpaciente": pac_id}))
                 inc_int_pac = urllib.parse.quote(json.dumps([{"model": "paciente"}, {"model": "cobertura"}, {"model": "planCobertura"}]))
                 url_int_pac = f"https://api.er.globalapp.ar/api/internaciones/get-all?filters={f_int_pac}&includes={inc_int_pac}&order=[[%22ingresofecha%22,%22DESC%22]]&pageSize=20&page=1"
-                req_int_pac = urllib.request.Request(url_int_pac)
-                int_pac_resp = json.loads(opener.open(req_int_pac).read().decode("utf-8"))
+                int_pac_resp = _ga_get_json(opener, url_int_pac)
                 matched_int = _pick_internacion(int_pac_resp.get("rows", []), fecha_cirugia)
                 if matched_int:
                     first_int = matched_int
@@ -457,8 +477,7 @@ def relevar_cirugias(payload):
                 f_p = urllib.parse.quote(json.dumps({"idinternacion": idint}))
                 inc_p = urllib.parse.quote(json.dumps([{"model": "prestacion"}]))
                 url_p = f"https://api.er.globalapp.ar/api/internaciones-prestaciones/get-all?filters={f_p}&includes={inc_p}"
-                req_prest = urllib.request.Request(url_p)
-                prest_resp = json.loads(opener.open(req_prest).read().decode("utf-8"))
+                prest_resp = _ga_get_json(opener, url_p)
                 prest_rows = prest_resp if isinstance(prest_resp, list) else prest_resp.get("rows", [])
 
                 for pr in prest_rows:
@@ -509,8 +528,7 @@ def relevar_cirugias(payload):
                 rid = reg.get("_id")
                 if not rid:
                     continue
-                req_det = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros/{rid}")
-                det_data = json.loads(opener.open(req_det).read().decode("utf-8"))
+                det_data = _ga_get_json(opener, f"https://api.er.globalapp.ar/api/historia-clinica-get-registros/{rid}")
                 comps = det_data.get("datos", {}).get("componentes", [])
                 for c in comps:
                     lbl = str(c.get("label", "")).upper()
@@ -529,21 +547,25 @@ def relevar_cirugias(payload):
                         elif isinstance(vals, str) and vals.strip():
                             recargo_checkbox_vals.append(vals.strip())
 
+        hc_rate_limited = False
         if np:
             try:
                 np_variants = [np, str(np)]
                 if str(np).isdigit():
                     np_variants.append(int(str(np)))
                 q_hc = urllib.parse.quote(json.dumps({"datos.numero_parte": {"$in": np_variants}}))
-                req_hc = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros?page=1&pageSize=10&query={q_hc}")
-                hc_resp = json.loads(opener.open(req_hc).read().decode("utf-8"))
+                hc_resp = _ga_get_json(opener, f"https://api.er.globalapp.ar/api/historia-clinica-get-registros?page=1&pageSize=10&query={q_hc}")
                 _extract_hc_regs(hc_resp.get("registros", []))
+            except urllib.error.HTTPError as he_hc:
+                if he_hc.code == 429:
+                    hc_rate_limited = True
+                log(f"  Aviso al consultar protocolo quirúrgico #{np}: {he_hc}")
             except Exception as e:
                 log(f"  Aviso al consultar protocolo quirúrgico #{np}: {e}")
 
         # Fallback por internación / paciente si no apareció protocolo por numero_parte
         pac_id = (pac or {}).get("id")
-        if not protocolo_parts and (idint or pac_id):
+        if not protocolo_parts and not hc_rate_limited and (idint or pac_id):
             try:
                 or_filters = []
                 if idint:
@@ -558,8 +580,7 @@ def relevar_cirugias(payload):
                         {"id_paciente": pac_id},
                     ])
                 q_fb = urllib.parse.quote(json.dumps({"$or": or_filters}))
-                req_fb = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros?page=1&pageSize=15&query={q_fb}")
-                fb_resp = json.loads(opener.open(req_fb).read().decode("utf-8"))
+                fb_resp = _ga_get_json(opener, f"https://api.er.globalapp.ar/api/historia-clinica-get-registros?page=1&pageSize=15&query={q_fb}")
                 _extract_hc_regs(fb_resp.get("registros", []))
                 if protocolo_parts:
                     log(f"  [Fallback HC] Protocolo recuperado por internación/paciente para parte #{np}")
@@ -778,6 +799,7 @@ def relevar_cirugias(payload):
             "selected": False,
             "matched_panel": False
         })
+        time.sleep(0.25)
 
     log(f"Relevamiento completado con éxito: {len(partes_procesados)} cirugías procesadas.")
     out = {
@@ -1169,6 +1191,7 @@ def check_aoter_existing_tripticos(payload):
             hasta_fmt = f"{p[2]}/{p[1]}/{p[0]}"
 
     existing_orders = []
+    logged_diag = False
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
@@ -1273,6 +1296,25 @@ def check_aoter_existing_tripticos(payload):
                 }''')
 
                 log(f"  -> {len(rows_data)} tríptico(s) registrado(s) en AOTER para Dr(a). {doc_name}.")
+                if len(rows_data) == 0 and not logged_diag:
+                    logged_diag = True
+                    try:
+                        diag = page.evaluate('''() => {
+                            const tables = document.querySelectorAll("table").length;
+                            const trs = document.querySelectorAll("table tbody tr").length;
+                            const iframes = document.querySelectorAll("iframe").length;
+                            const links = Array.from(document.querySelectorAll("a"))
+                                .map(a => ({ t: (a.innerText || "").trim(), h: a.getAttribute("href") || "" }))
+                                .filter(x => /triptic|list|orden|cirug|consulta/i.test(x.t + " " + x.h))
+                                .slice(0, 12);
+                            const bodySample = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 250);
+                            return { url: location.href, title: document.title, tables, trs, iframes, links, bodySample };
+                        }''')
+                        log(f"  [Diag AOTER] URL={diag.get('url')} | title={diag.get('title')} | tables={diag.get('tables')} | trs={diag.get('trs')} | iframes={diag.get('iframes')}")
+                        log(f"  [Diag AOTER] links={json.dumps(diag.get('links', []), ensure_ascii=False)}")
+                        log(f"  [Diag AOTER] body={diag.get('bodySample')}")
+                    except Exception as e_diag:
+                        log(f"  [Diag AOTER] error inspeccionando DOM: {e_diag}")
                 for rd in rows_data:
                     existing_orders.append({
                         "doctor_name": doc_name,
