@@ -528,7 +528,7 @@ export const Tripticos: React.FC = () => {
           desde: dateFrom,
           hasta: dateTo,
           professionals: configuredProfs,
-          show_browser: false
+          show_browser: showBrowser
         });
 
         if (checkRes && checkRes.success && Array.isArray(checkRes.tripticos_existentes)) {
@@ -541,17 +541,29 @@ export const Tripticos: React.FC = () => {
           nonParticularList.forEach(surg => {
             const pNorm = normText(surg.paciente_nombre);
             const sDoc = normText(surg.especialista_nombre);
+            const ayu1Norm = normText(surg.ayudante_1_nombre || '');
+            const ayu2Norm = normText(surg.ayudante_2_nombre || '');
+            const surgNuc = (surg.paciente_nuc || '').trim();
+
             const matchAoter = aoterItems.find((ao: any) => {
+              const aoNuc = String(ao.nuc || '').trim();
+              if (surgNuc && aoNuc && surgNuc !== '0' && surgNuc !== '1' && aoNuc === surgNuc) {
+                return true;
+              }
+
               const aoDoc = normText(ao.doctor_name || '');
-              const sameDoc = !aoDoc || !sDoc || aoDoc.includes(sDoc) || sDoc.includes(aoDoc);
-              if (!sameDoc) return false;
+              const sameTeamDoc = !aoDoc || [sDoc, ayu1Norm, ayu2Norm].some(
+                d => d && (aoDoc.includes(d) || d.includes(aoDoc))
+              );
 
               const aoPac = normText(ao.paciente || '');
-              if (aoPac && pNorm && (aoPac.includes(pNorm) || pNorm.includes(aoPac))) return true;
+              if (aoPac && pNorm && (aoPac.includes(pNorm) || pNorm.includes(aoPac))) {
+                return sameTeamDoc || aoPac === pNorm;
+              }
 
-              // Comparación por fecha
+              // Comparación por fecha + prefijo de apellido/nombre
               const aoFecha = (ao.fecha || '').trim();
-              if (aoFecha && (aoFecha === surg.fecha_cirugia || aoFecha.split('/').reverse().join('-') === surg.fecha_cirugia)) {
+              if (sameTeamDoc && aoFecha && (aoFecha === surg.fecha_cirugia || aoFecha.split('/').reverse().join('-') === surg.fecha_cirugia)) {
                 return aoPac && pNorm && (aoPac.slice(0, 5) === pNorm.slice(0, 5));
               }
               return false;

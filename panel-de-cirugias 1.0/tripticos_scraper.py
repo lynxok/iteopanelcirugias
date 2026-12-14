@@ -1230,33 +1230,8 @@ def check_aoter_existing_tripticos(payload):
                     context.close()
                     continue
 
-                # Buscar dinámicamente el enlace de listado de trípticos en el menú principal de SGAPI
-                menu_info = page.evaluate('''() => {
-                    const allLinks = Array.from(document.querySelectorAll("a"))
-                        .map(a => ({
-                            text: (a.innerText || a.textContent || "").replace(/\\s+/g, " ").trim(),
-                            href: a.href || a.getAttribute("href") || ""
-                        }))
-                        .filter(x => x.href && !x.href.startsWith("javascript:") && !x.href.endsWith("#"));
-                    const target = allLinks.find(x => {
-                        const combined = (x.text + " " + x.href).toLowerCase();
-                        if (combined.includes("carga_triptico") || combined.includes("cargar")) return false;
-                        return /listar.*triptic|listado.*triptic|mis.*triptic|consulta.*triptic/i.test(combined);
-                    }) || allLinks.find(x => {
-                        const combined = (x.text + " " + x.href).toLowerCase();
-                        return combined.includes("triptic") && !combined.includes("carga");
-                    });
-                    return { target, allLinks: allLinks.slice(0, 25) };
-                }''')
-
-                target_link = menu_info.get("target") if isinstance(menu_info, dict) else None
-                if target_link and target_link.get("href"):
-                    log(f"  [AOTER Menu] Navegando a '{target_link.get('text')}' -> {target_link.get('href')}")
-                    page.goto(target_link["href"], timeout=25000)
-                else:
-                    if not logged_diag:
-                        log(f"  [Diag AOTER Menu] Enlaces encontrados tras login: {json.dumps(menu_info.get('allLinks', []) if isinstance(menu_info, dict) else [], ensure_ascii=False)}")
-                    page.goto("https://servicios.aoter.com.ar/sgapi/listar_triptico.html", timeout=25000)
+                # Navegar directo a Listar Trípticos (URL confirmada en SGAPI)
+                page.goto("https://servicios.aoter.com.ar/sgapi/listar_triptico.html", timeout=25000)
                 try:
                     page.wait_for_load_state("networkidle", timeout=8000)
                 except Exception:
@@ -1294,56 +1269,80 @@ def check_aoter_existing_tripticos(payload):
                     except Exception as e_f:
                         log(f"  [Aviso] Error ajustando filtro de fechas en AOTER: {e_f}")
 
-                # Extraer filas de la tabla de Trípticos Ingresados
-                rows_data = page.evaluate('''() => {
-                    const results = [];
-                    // Buscar filas de la tabla
-                    const trs = document.querySelectorAll("table tbody tr");
-                    trs.forEach(tr => {
-                        const tds = tr.querySelectorAll("td");
-                        if (tds.length >= 4) {
-                            const fText = tds[0]?.innerText?.trim() || "";
-                            const pText = tds[1]?.innerText?.trim() || "";
-                            const osText = tds[2]?.innerText?.trim() || "";
-                            const estText = tds[3]?.innerText?.trim() || "";
-                            // Extraer NUC u orden si existen en enlaces o botones
-                            const links = Array.from(tr.querySelectorAll("a, button")).map(a => a.getAttribute("href") || a.getAttribute("onclick") || "").join(" ");
-                            results.push({
-                                fecha: fText,
-                                paciente: pText,
-                                obra_social: osText,
-                                estado: estText,
-                                extra: links
-                            });
+                # Extraer filas de todas las páginas de la tabla de Trípticos Ingresados
+                rows_data = []
+                seen_keys = set()
+                prev_first_sig = None
+
+                for _page_num in range(20):
+                    page_rows = page.evaluate('''() => {
+                        const results = [];
+                        const trs = document.querySelectorAll("table tbody tr");
+                        trs.forEach(tr => {
+                            const tds = tr.querySelectorAll("td");
+                            if (tds.length >= 5) {
+                                const nucText = tds[0]?.innerText?.trim() || "";
+                                const fText = tds[1]?.innerText?.trim() || "";
+                                const pText = tds[2]?.innerText?.trim() || "";
+                                const osText = tds[3]?.innerText?.trim() || "";
+                                const estText = tds[4]?.innerText?.trim() || "";
+                                // Ignorar filas de tablas contenedoras validando que tds[1] sea fecha
+                                if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(fText) && !/^\\d{2}\\/\\d{2}\\/\\d{4}$/.test(fText)) {
+                                    return;
+                                }
+                                const links = Array.from(tr.querySelectorAll("a, button")).map(a => a.getAttribute("href") || a.getAttribute("onclick") || "").join(" ");
+                                results.push({
+                                    nuc: nucText,
+                                    fecha: fText,
+                                    paciente: pText,
+                                    obra_social: osText,
+                                    estado: estText,
+                                    extra: links
+                                });
+                            }
+                        });
+                        return results;
+                    }''')
+
+                    if not page_rows:
+                        break
+
+                    first_sig = f"{page_rows[0].get('nuc')}|{page_rows[0].get('fecha')}|{page_rows[0].get('paciente')}"
+                    if first_sig == prev_first_sig:
+                        break
+                    prev_first_sig = first_sig
+
+                    for r in page_rows:
+                        r_key = f"{r.get('nuc')}|{r.get('fecha')}|{r.get('paciente')}"
+                        if r_key not in seen_keys:
+                            seen_keys.add(r_key)
+                            rows_data.append(r)
+
+                    clicked_next = page.evaluate('''() => {
+                        const els = Array.from(document.querySelectorAll("a, button, li"));
+                        const nextBtn = els.find(el => {
+                            const txt = (el.innerText || el.textContent || "").trim().toLowerCase();
+                            if (txt !== "siguiente" && txt !== "next") return false;
+                            const cls = (el.className || "").toLowerCase();
+                            const parentCls = (el.parentElement?.className || "").toLowerCase();
+                            return !cls.includes("disabled") && !parentCls.includes("disabled") && !el.disabled;
+                        });
+                        if (nextBtn) {
+                            nextBtn.click();
+                            return true;
                         }
-                    });
-                    return results;
-                }''')
+                        return false;
+                    }''')
+                    if not clicked_next:
+                        break
+                    page.wait_for_timeout(700)
 
                 log(f"  -> {len(rows_data)} tríptico(s) registrado(s) en AOTER para Dr(a). {doc_name}.")
-                if len(rows_data) == 0 and not logged_diag:
-                    logged_diag = True
-                    try:
-                        diag = page.evaluate('''() => {
-                            const tables = document.querySelectorAll("table").length;
-                            const trs = document.querySelectorAll("table tbody tr").length;
-                            const iframes = document.querySelectorAll("iframe").length;
-                            const links = Array.from(document.querySelectorAll("a"))
-                                .map(a => ({ t: (a.innerText || "").trim(), h: a.getAttribute("href") || "" }))
-                                .filter(x => /triptic|list|orden|cirug|consulta/i.test(x.t + " " + x.h))
-                                .slice(0, 12);
-                            const bodySample = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 250);
-                            return { url: location.href, title: document.title, tables, trs, iframes, links, bodySample };
-                        }''')
-                        log(f"  [Diag AOTER] URL={diag.get('url')} | title={diag.get('title')} | tables={diag.get('tables')} | trs={diag.get('trs')} | iframes={diag.get('iframes')}")
-                        log(f"  [Diag AOTER] links={json.dumps(diag.get('links', []), ensure_ascii=False)}")
-                        log(f"  [Diag AOTER] body={diag.get('bodySample')}")
-                    except Exception as e_diag:
-                        log(f"  [Diag AOTER] error inspeccionando DOM: {e_diag}")
                 for rd in rows_data:
                     existing_orders.append({
                         "doctor_name": doc_name,
                         "matricula": prof.get("matricula", ""),
+                        "nuc": rd.get("nuc", ""),
                         "fecha": rd.get("fecha"),
                         "paciente": rd.get("paciente"),
                         "obra_social": rd.get("obra_social"),
