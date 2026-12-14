@@ -493,32 +493,89 @@ def relevar_cirugias(payload):
         # 3. Consultar Historia Clínica para Protocolo Quirúrgico y Recargo
         recargo_checkbox_vals = []
         protocolo_text = ""
+        protocolo_parts = []
+        PROTOCOLO_LABELS = (
+            "PROTOCOLO",
+            "PARTE OPERATORIO",
+            "DESCRIPCION QUIRURGICA",
+            "DESCRIPCIÓN QUIRÚRGICA",
+            "TECNICA QUIRURGICA",
+            "TÉCNICA QUIRÚRGICA",
+            "INFORME OPERATORIO",
+        )
+
+        def _extract_hc_regs(hc_regs):
+            for reg in hc_regs:
+                rid = reg.get("_id")
+                if not rid:
+                    continue
+                req_det = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros/{rid}")
+                det_data = json.loads(opener.open(req_det).read().decode("utf-8"))
+                comps = det_data.get("datos", {}).get("componentes", [])
+                for c in comps:
+                    lbl = str(c.get("label", "")).upper()
+                    if any(k in lbl for k in PROTOCOLO_LABELS):
+                        val = str(c.get("valor", "") or "").strip()
+                        if val and val not in protocolo_parts:
+                            protocolo_parts.append(val)
+                    elif "RECARGO" in lbl:
+                        # Puede ser Checkbox con opciones ['5%', '20%', '25%', '30%'] y valor [true, false, ...]
+                        opcs = c.get("opciones") or []
+                        vals = c.get("valor")
+                        if isinstance(vals, list):
+                            for i, v in enumerate(vals):
+                                if v is True and i < len(opcs):
+                                    recargo_checkbox_vals.append(str(opcs[i]).strip())
+                        elif isinstance(vals, str) and vals.strip():
+                            recargo_checkbox_vals.append(vals.strip())
+
         if np:
             try:
-                q_hc = urllib.parse.quote(json.dumps({"datos.numero_parte": {"$exists": True, "$eq": np}}))
-                req_hc = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros?page=1&pageSize=3&query={q_hc}")
+                np_variants = [np, str(np)]
+                if str(np).isdigit():
+                    np_variants.append(int(str(np)))
+                q_hc = urllib.parse.quote(json.dumps({"datos.numero_parte": {"$in": np_variants}}))
+                req_hc = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros?page=1&pageSize=10&query={q_hc}")
                 hc_resp = json.loads(opener.open(req_hc).read().decode("utf-8"))
-                for reg in hc_resp.get("registros", []):
-                    rid = reg.get("_id")
-                    req_det = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros/{rid}")
-                    det_data = json.loads(opener.open(req_det).read().decode("utf-8"))
-                    comps = det_data.get("datos", {}).get("componentes", [])
-                    for c in comps:
-                        lbl = str(c.get("label", "")).upper()
-                        if "PROTOCOLO" in lbl:
-                            protocolo_text = str(c.get("valor", "") or "").strip()
-                        elif "RECARGO" in lbl:
-                            # Puede ser Checkbox con opciones ['5%', '20%', '25%', '30%'] y valor [true, false, ...]
-                            opcs = c.get("opciones") or []
-                            vals = c.get("valor")
-                            if isinstance(vals, list):
-                                for i, v in enumerate(vals):
-                                    if v is True and i < len(opcs):
-                                        recargo_checkbox_vals.append(str(opcs[i]).strip())
-                            elif isinstance(vals, str) and vals.strip():
-                                recargo_checkbox_vals.append(vals.strip())
+                _extract_hc_regs(hc_resp.get("registros", []))
             except Exception as e:
                 log(f"  Aviso al consultar protocolo quirúrgico #{np}: {e}")
+
+        # Fallback por internación / paciente si no apareció protocolo por numero_parte
+        if not protocolo_parts and (idint or pac_id):
+            try:
+                or_filters = []
+                if idint:
+                    or_filters.extend([
+                        {"id_internacion": idint},
+                        {"internacion_id": idint},
+                        {"datos.id_internacion": idint},
+                    ])
+                if pac_id:
+                    or_filters.extend([
+                        {"paciente_id": pac_id},
+                        {"id_paciente": pac_id},
+                    ])
+                q_fb = urllib.parse.quote(json.dumps({"$or": or_filters}))
+                req_fb = urllib.request.Request(f"https://api.er.globalapp.ar/api/historia-clinica-get-registros?page=1&pageSize=15&query={q_fb}")
+                fb_resp = json.loads(opener.open(req_fb).read().decode("utf-8"))
+                _extract_hc_regs(fb_resp.get("registros", []))
+                if protocolo_parts:
+                    log(f"  [Fallback HC] Protocolo recuperado por internación/paciente para parte #{np}")
+            except Exception as e_fb:
+                log(f"  Aviso en fallback de protocolo quirúrgico #{np}: {e_fb}")
+
+        # Fallback en campos de texto del propio objeto parte
+        if not protocolo_parts:
+            for field_name in ("protocolo", "protocolo_quirurgico", "descripcion_quirurgica", "observaciones"):
+                raw_val = str(parte.get(field_name) or "").strip()
+                if raw_val:
+                    protocolo_parts.append(raw_val)
+                    log(f"  [Fallback Parte] Protocolo recuperado desde '{field_name}' para parte #{np}")
+                    break
+
+        if protocolo_parts:
+            protocolo_text = "\n\n".join(protocolo_parts)
 
         # Si no hubo prestaciones quirúrgicas principales cargadas en internación (o solo vino radioscopía 340907),
         # buscar prácticas quirúrgicas en el texto del protocolo operatorio
@@ -1151,6 +1208,10 @@ def check_aoter_existing_tripticos(payload):
 
                 # Navegar a Listar Trípticos
                 page.goto("https://servicios.aoter.com.ar/sgapi/listar_tripticos.html", timeout=25000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=8000)
+                except Exception:
+                    pass
                 page.wait_for_timeout(1500)
 
                 # Ajustar rango de fechas si existen campos desde/hasta
@@ -1169,12 +1230,20 @@ def check_aoter_existing_tripticos(payload):
                                 hInp.value = fechas.h;
                                 hInp.dispatchEvent(new Event("change", { bubbles: true }));
                             }
-                            const btn = document.querySelector("button:has-text('Buscar'), input[value*='Buscar' i]");
+                            const candidates = Array.from(document.querySelectorAll("button, input[type='submit'], input[type='button'], a.btn"));
+                            const btn = candidates.find(el => {
+                                const txt = (el.innerText || el.value || "").toLowerCase();
+                                return txt.includes("buscar") || txt.includes("filtrar");
+                            });
                             if (btn) btn.click();
                         }''', {"d": desde_fmt, "h": hasta_fmt})
-                        page.wait_for_timeout(2000)
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=8000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(2500)
                     except Exception as e_f:
-                        pass
+                        log(f"  [Aviso] Error ajustando filtro de fechas en AOTER: {e_f}")
 
                 # Extraer filas de la tabla de Trípticos Ingresados
                 rows_data = page.evaluate('''() => {

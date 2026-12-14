@@ -476,11 +476,50 @@ export const Tripticos: React.FC = () => {
         };
       });
 
+      // Excluir cirugías con cobertura "Particular" (no llevan trípticos)
+      const particularCount = enrichedList.filter(s =>
+        (s.obra_social || '').toUpperCase().includes('PARTICULAR')
+      ).length;
+      const nonParticularList = enrichedList.filter(
+        s => !(s.obra_social || '').toUpperCase().includes('PARTICULAR')
+      );
+      if (particularCount > 0) {
+        setLogs(prev => [
+          ...prev,
+          `[${new Date().toLocaleTimeString()}] ${particularCount} cirugía(s) con cobertura "Particular" omitida(s) automáticamente.`
+        ]);
+      }
+
       // Paso 4: Chequeo automático de trípticos ya cargados en AOTER SGAPI
+      const configuredProfs = professionals.filter(p => p.sgapi_username && p.sgapi_password);
+      const normText = (val: string) =>
+        (val || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Z]/g, '');
+
+      // Avisar si hay médicos en el rango sin credenciales SGAPI configuradas
+      const missingCredDocs = Array.from(
+        new Set(
+          nonParticularList
+            .map(s => s.especialista_nombre)
+            .filter(docName => {
+              const dNorm = normText(docName);
+              return dNorm && !configuredProfs.some(p => {
+                const pNorm = normText(p.doctor_name);
+                return pNorm && (pNorm.includes(dNorm) || dNorm.includes(pNorm));
+              });
+            })
+        )
+      );
+      if (missingCredDocs.length > 0) {
+        setLogs(prev => [
+          ...prev,
+          `[Aviso AOTER] Médicos sin credenciales SGAPI configuradas (no se pudo verificar AOTER): ${missingCredDocs.join(', ')}`
+        ]);
+      }
+
       setLoadingMessage('Verificando trípticos ya existentes en AOTER SGAPI...');
       setLogs(prev => [
         ...prev,
-        `[${new Date().toLocaleTimeString()}] Consultando portal AOTER SGAPI (Listar Trípticos) para detectar cirugías ya cargadas...`
+        `[${new Date().toLocaleTimeString()}] Consultando portal AOTER SGAPI (Listar Trípticos) para ${configuredProfs.length} profesional(es)...`
       ]);
 
       try {
@@ -488,7 +527,7 @@ export const Tripticos: React.FC = () => {
           action: 'check_existing_aoter',
           desde: dateFrom,
           hasta: dateTo,
-          professionals,
+          professionals: configuredProfs,
           show_browser: false
         });
 
@@ -499,15 +538,15 @@ export const Tripticos: React.FC = () => {
             `[${new Date().toLocaleTimeString()}] AOTER SGAPI: ${aoterItems.length} trípticos encontrados en el portal.`
           ]);
 
-          enrichedList.forEach(surg => {
-            const pNorm = surg.paciente_nombre.toUpperCase().replace(/[^A-Z]/g, '');
+          nonParticularList.forEach(surg => {
+            const pNorm = normText(surg.paciente_nombre);
+            const sDoc = normText(surg.especialista_nombre);
             const matchAoter = aoterItems.find((ao: any) => {
-              const aoDoc = (ao.doctor_name || '').toUpperCase().replace(/[^A-Z]/g, '');
-              const sDoc = surg.especialista_nombre.toUpperCase().replace(/[^A-Z]/g, '');
+              const aoDoc = normText(ao.doctor_name || '');
               const sameDoc = !aoDoc || !sDoc || aoDoc.includes(sDoc) || sDoc.includes(aoDoc);
               if (!sameDoc) return false;
 
-              const aoPac = (ao.paciente || '').toUpperCase().replace(/[^A-Z]/g, '');
+              const aoPac = normText(ao.paciente || '');
               if (aoPac && pNorm && (aoPac.includes(pNorm) || pNorm.includes(aoPac))) return true;
 
               // Comparación por fecha
@@ -532,8 +571,17 @@ export const Tripticos: React.FC = () => {
         ]);
       }
 
-      // Filtrar cirugías ya sincronizadas previamente en historial local
-      const pendingList = enrichedList.filter(s => {
+      // Filtrar cirugías ya sincronizadas previamente en historial local o ya presentadas en AOTER
+      const alreadyInAoterCount = nonParticularList.filter(s => s.ya_cargada_aoter).length;
+      if (alreadyInAoterCount > 0) {
+        setLogs(prev => [
+          ...prev,
+          `[${new Date().toLocaleTimeString()}] ${alreadyInAoterCount} cirugía(s) omitida(s) por ya estar presentadas en AOTER.`
+        ]);
+      }
+
+      const pendingList = nonParticularList.filter(s => {
+        if (s.ya_cargada_aoter) return false;
         const key = `${s.fecha_cirugia}_${s.paciente_dni || s.paciente_nombre}`;
         return !syncedIds.has(key);
       });
