@@ -161,7 +161,7 @@ def _build_globalapp_opener(token_cookie: str = ""):
     return opener, cj
 
 
-def _ga_get_json(opener, url: str, retries: int = 3, base_delay: float = 2.0):
+def _ga_get_json(opener, url: str, retries: int = 4, base_delay: float = 3.0):
     """GET JSON a GlobalApp con reintento y backoff ante HTTP 429 / 502 / 503 / 504 o timeout."""
     for attempt in range(retries + 1):
         try:
@@ -799,7 +799,7 @@ def relevar_cirugias(payload):
             "selected": False,
             "matched_panel": False
         })
-        time.sleep(0.25)
+        time.sleep(0.45)
 
     log(f"Relevamiento completado con éxito: {len(partes_procesados)} cirugías procesadas.")
     out = {
@@ -1230,8 +1230,33 @@ def check_aoter_existing_tripticos(payload):
                     context.close()
                     continue
 
-                # Navegar a Listar Trípticos
-                page.goto("https://servicios.aoter.com.ar/sgapi/listar_tripticos.html", timeout=25000)
+                # Buscar dinámicamente el enlace de listado de trípticos en el menú principal de SGAPI
+                menu_info = page.evaluate('''() => {
+                    const allLinks = Array.from(document.querySelectorAll("a"))
+                        .map(a => ({
+                            text: (a.innerText || a.textContent || "").replace(/\\s+/g, " ").trim(),
+                            href: a.href || a.getAttribute("href") || ""
+                        }))
+                        .filter(x => x.href && !x.href.startsWith("javascript:") && !x.href.endsWith("#"));
+                    const target = allLinks.find(x => {
+                        const combined = (x.text + " " + x.href).toLowerCase();
+                        if (combined.includes("carga_triptico") || combined.includes("cargar")) return false;
+                        return /listar.*triptic|listado.*triptic|mis.*triptic|consulta.*triptic/i.test(combined);
+                    }) || allLinks.find(x => {
+                        const combined = (x.text + " " + x.href).toLowerCase();
+                        return combined.includes("triptic") && !combined.includes("carga");
+                    });
+                    return { target, allLinks: allLinks.slice(0, 25) };
+                }''')
+
+                target_link = menu_info.get("target") if isinstance(menu_info, dict) else None
+                if target_link and target_link.get("href"):
+                    log(f"  [AOTER Menu] Navegando a '{target_link.get('text')}' -> {target_link.get('href')}")
+                    page.goto(target_link["href"], timeout=25000)
+                else:
+                    if not logged_diag:
+                        log(f"  [Diag AOTER Menu] Enlaces encontrados tras login: {json.dumps(menu_info.get('allLinks', []) if isinstance(menu_info, dict) else [], ensure_ascii=False)}")
+                    page.goto("https://servicios.aoter.com.ar/sgapi/listar_triptico.html", timeout=25000)
                 try:
                     page.wait_for_load_state("networkidle", timeout=8000)
                 except Exception:
