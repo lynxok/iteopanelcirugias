@@ -864,10 +864,8 @@ ipcMain.on('ready-to-print', (event, printerName) => {
     const win = BrowserWindow.fromWebContents(webContents);
     if (!win) return;
 
-    const isWristband = win !== mainWindow;
-
     // Loggear URL y título para diagnóstico
-    console.log(`[Electron Print] ready-to-print recibido. isWristband=${isWristband} | URL: "${webContents.getURL()}" | Título: "${webContents.getTitle()}"`);
+    console.log(`[Electron Print] ready-to-print recibido. URL del remitente: "${webContents.getURL()}" | Título: "${webContents.getTitle()}"`);
 
     const printOptions = {
         silent: !!printerName,
@@ -875,14 +873,9 @@ ipcMain.on('ready-to-print', (event, printerName) => {
         margins: {
             marginType: 'none'
         },
+        marginsType: 1, // Fallback legacy de Electron para forzar ocultación de cabeceras/pies de página
         pageRanges: [{ from: 0, to: 0 }]
     };
-
-    if (isWristband) {
-        printOptions.pageSize = { width: 280000, height: 30000 };
-        printOptions.scaleFactor = 100;
-        console.log(`[Electron Print] Modo pulsera: pageSize=280000x30000um, scaleFactor=100`);
-    }
 
     if (printerName) {
         printOptions.deviceName = printerName;
