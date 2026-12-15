@@ -824,7 +824,7 @@ def transfer_aoter(payload):
     surgeries = payload.get("surgeries", [])
     professionals = payload.get("professionals", [])
     show_browser = bool(payload.get("show_browser", False))
-    dry_run = bool(payload.get("dry_run", True))
+    dry_run = bool(payload.get("dry_run", False))
 
     if not surgeries:
         return {"success": False, "error": "No se recibieron cirugías para transferir a AOTER"}
@@ -996,13 +996,44 @@ def transfer_aoter(payload):
                         }''', {"nombre": pac_nom_target, "dni": dni, "fnac": pac_fnac_target, "sexo": pac_sexo_target})
                         page.wait_for_timeout(1500)
 
+                    # Calcular edad del paciente en años
+                    edad_anios = 50
+                    fnac_raw = (surg.get("paciente_fecha_nacimiento") or "").strip()
+                    fcir_raw = (surg.get("fecha_cirugia") or "").strip()
+                    if fnac_raw:
+                        try:
+                            fnac_dt = datetime.strptime(fnac_raw[:10], "%Y-%m-%d").date() if "-" in fnac_raw[:10] else datetime.strptime(fnac_raw[:10], "%d/%m/%Y").date()
+                            ref_dt = datetime.now().date()
+                            if fcir_raw:
+                                try:
+                                    ref_dt = datetime.strptime(fcir_raw[:10], "%Y-%m-%d").date() if "-" in fcir_raw[:10] else datetime.strptime(fcir_raw[:10], "%d/%m/%Y").date()
+                                except Exception:
+                                    pass
+                            calc_age = ref_dt.year - fnac_dt.year - ((ref_dt.month, ref_dt.day) < (fnac_dt.month, fnac_dt.day))
+                            if 0 <= calc_age <= 120:
+                                edad_anios = calc_age
+                        except Exception:
+                            pass
+
+                    # Completar input de edad si SGAPI lo muestra ("Sin fecha de nacimiento: ingrese la edad en años.")
+                    age_input = page.locator('input[placeholder*="Años" i], input[placeholder*="Anos" i], input#edadPaciente, input[id*="edad" i], input[name*="edad" i]').first
+                    if age_input.count() > 0 and age_input.is_visible():
+                        cur_val = (age_input.input_value() or "").strip()
+                        if not cur_val:
+                            age_input.fill(str(edad_anios))
+                            age_input.dispatch_event("change")
+                            age_input.blur()
+                            log(f"  Edad del paciente completada automáticamente: {edad_anios} años.")
+
                     # Asegurar campos requeridos de afiliado y edad en cabecera
                     page.evaluate('''(pData) => {
                         if ($("#nroAfiliado").text() === "-" || !$("#nroAfiliado").text()) $("#nroAfiliado").text(pData.dni || "0");
-                        if ($("#edadPaciente").text() === "-" || !$("#edadPaciente").text()) $("#edadPaciente").text("50 años");
+                        if ($("#edadPaciente").length && !$("#edadPaciente").is("input")) {
+                            if ($("#edadPaciente").text() === "-" || !$("#edadPaciente").text()) $("#edadPaciente").text(pData.edad + " años");
+                        }
                         if ($("#afiliadoText").val() === "") $("#afiliadoText").val(pData.nombre);
                         if ($("#agregarEntidad").is(":visible")) $("#agregarEntidad").modal("hide");
-                    }''', {"dni": dni, "nombre": pac_nom_target})
+                    }''', {"dni": dni, "nombre": pac_nom_target, "edad": edad_anios})
 
                     # 5. Diagnóstico y Tratamiento
                     diag = surg.get("diagnostico") or "PROCEDIMIENTO QUIRURGICO"
@@ -1112,9 +1143,36 @@ def transfer_aoter(payload):
                         page.wait_for_timeout(2500)
 
                     # 10. Confirmación Final
+                    modal_vp = page.locator('#modalVistaPreviaTriptico')
+                    try:
+                        modal_vp.wait_for(state="visible", timeout=8000)
+                    except Exception:
+                        err_txt = page.evaluate('''() => {
+                            const sels = ['.ui.error.message', '.ui.modal.visible', '.alert', '#mensajesError', '.error.message'];
+                            const msgs = [];
+                            for (const s of sels) {
+                                document.querySelectorAll(s).forEach(el => {
+                                    const st = window.getComputedStyle(el);
+                                    if (st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null) {
+                                        const t = (el.innerText || '').trim();
+                                        if (t) msgs.push(t);
+                                    }
+                                });
+                            }
+                            return msgs.join(' | ');
+                        }''')
+                        detail = f" Detalle: {err_txt}" if err_txt else ""
+                        if show_browser and payload.get("pause_on_error"):
+                            log("  [PAUSA] Ventana detenida en la pantalla de error. Cerrá el navegador cuando termines de inspeccionar.")
+                            try:
+                                page.wait_for_event("close", timeout=300000)
+                            except Exception:
+                                pass
+                        raise RuntimeError(f"SGAPI no abrió la vista previa del tríptico.{detail}")
+
                     orden_aoter = ""
                     if not dry_run:
-                        confirmar_btn = page.locator('#modalVistaPreviaTriptico .button.approve, #modalVistaPreviaTriptico .button:has-text("Confirmar")')
+                        confirmar_btn = page.locator('#modalVistaPreviaTriptico .button.approve, #modalVistaPreviaTriptico .button:has-text("Confirmar"), #modalVistaPreviaTriptico button:has-text("Confirmar")')
                         if confirmar_btn.count() > 0:
                             confirmar_btn.first.click()
                             page.wait_for_timeout(3500)
@@ -1132,10 +1190,15 @@ def transfer_aoter(payload):
                             time.sleep(20)
                         log("  [MODO PRUEBA] Cerrando modal con 'Volver' sin guardar cambios.")
                         volver_btn = page.locator('#modalVistaPreviaTriptico button, #modalVistaPreviaTriptico .button, #modalVistaPreviaTriptico a').filter(has_text="Volver")
-                        if volver_btn.count() > 0:
-                            volver_btn.first.click()
-                        else:
-                            page.evaluate('() => $("#modalVistaPreviaTriptico").modal("hide");')
+                        closed = False
+                        if volver_btn.count() > 0 and volver_btn.first.is_visible():
+                            try:
+                                volver_btn.first.click(timeout=5000)
+                                closed = True
+                            except Exception:
+                                closed = False
+                        if not closed:
+                            page.evaluate('() => { if (window.$) $("#modalVistaPreviaTriptico").modal("hide"); }')
                         page.wait_for_timeout(1000)
 
                     results.append({
@@ -1188,7 +1251,13 @@ def check_aoter_existing_tripticos(payload):
     if hasta and len(hasta) >= 10:
         p = hasta[:10].split("-")
         if len(p) == 3:
-            hasta_fmt = f"{p[2]}/{p[1]}/{p[0]}"
+            try:
+                hasta_dt = datetime.strptime(hasta[:10], "%Y-%m-%d").date()
+                today_dt = datetime.now().date()
+                effective_hasta = today_dt if hasta_dt < today_dt else hasta_dt
+                hasta_fmt = effective_hasta.strftime("%d/%m/%Y")
+            except Exception:
+                hasta_fmt = f"{p[2]}/{p[1]}/{p[0]}"
 
     existing_orders = []
     logged_diag = False

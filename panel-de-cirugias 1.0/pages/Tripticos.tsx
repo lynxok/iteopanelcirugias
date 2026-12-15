@@ -430,7 +430,11 @@ export const Tripticos: React.FC = () => {
       }
 
       // Paso 3: Cruce e indexación
-      const syncedIds = new Set(history.map(h => `${h.fecha_cirugia}_${h.paciente_dni || h.paciente_nombre}`));
+      const syncedIds = new Set(
+        history
+          .filter(h => h.status === 'synced')
+          .map(h => `${h.fecha_cirugia}_${h.paciente_dni || h.paciente_nombre}`)
+      );
 
       const enrichedList: TripticoCirugia[] = gaPartes.map(ga => {
         // Buscar match en panelSurgeries
@@ -494,6 +498,13 @@ export const Tripticos: React.FC = () => {
       const configuredProfs = professionals.filter(p => p.sgapi_username && p.sgapi_password);
       const normText = (val: string) =>
         (val || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Z]/g, '');
+      const normTokens = (val: string) =>
+        (val || '')
+          .toUpperCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .split(/[^A-Z]+/)
+          .filter(t => t.length >= 2);
 
       // Avisar si hay médicos en el rango sin credenciales SGAPI configuradas
       const missingCredDocs = Array.from(
@@ -540,6 +551,7 @@ export const Tripticos: React.FC = () => {
 
           nonParticularList.forEach(surg => {
             const pNorm = normText(surg.paciente_nombre);
+            const pTokens = normTokens(surg.paciente_nombre);
             const sDoc = normText(surg.especialista_nombre);
             const ayu1Norm = normText(surg.ayudante_1_nombre || '');
             const ayu2Norm = normText(surg.ayudante_2_nombre || '');
@@ -559,6 +571,16 @@ export const Tripticos: React.FC = () => {
               const aoPac = normText(ao.paciente || '');
               if (aoPac && pNorm && (aoPac.includes(pNorm) || pNorm.includes(aoPac))) {
                 return sameTeamDoc || aoPac === pNorm;
+              }
+
+              // Order-independent token containment (e.g. "WENDLER MARIANO" vs "MARIANO WENDLER")
+              const aoTokens = normTokens(ao.paciente || '');
+              if (pTokens.length >= 2 && aoTokens.length >= 2) {
+                const [shorter, longer] = pTokens.length <= aoTokens.length ? [pTokens, aoTokens] : [aoTokens, pTokens];
+                const longerSet = new Set(longer);
+                if (shorter.every(t => longerSet.has(t))) {
+                  return sameTeamDoc || pTokens.length === aoTokens.length;
+                }
               }
 
               // Comparación por fecha + prefijo de apellido/nombre
@@ -906,7 +928,8 @@ export const Tripticos: React.FC = () => {
         action: 'transfer_aoter',
         surgeries: selectedSurgeries,
         professionals,
-        show_browser: showBrowser
+        show_browser: showBrowser,
+        dry_run: false
       });
 
       if (!result || !result.success) {
