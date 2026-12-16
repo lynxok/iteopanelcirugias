@@ -1707,6 +1707,75 @@ def _open_and_wait_prestaciones(page, matching_row, timeout_ms: int = 12000) -> 
     return ""
 
 
+def _trigger_pac_and_verify(page) -> tuple[bool, str | None]:
+    """
+    Clicks the PAC button, confirms any modal, and verifies the HTTP response
+    of `send-to-pac` so 4xx/5xx rejections are never reported as success.
+    """
+    pac_responses = []
+
+    def on_response(resp):
+        try:
+            if "send-to-pac" in (resp.url or ""):
+                body = ""
+                try:
+                    body = resp.text()
+                except Exception:
+                    body = ""
+                pac_responses.append({
+                    "status": resp.status,
+                    "url": resp.url,
+                    "body": body,
+                })
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+    try:
+        pac_btn = page.get_by_role("button", name=re.compile(r"PAC"))
+        if pac_btn.count() == 0 or not pac_btn.first.is_visible():
+            log("[Arco en C] Botón PAC no visible; se omite envío a PAC.")
+            return True, None
+
+        log("[Arco en C] Pulsando botón PAC a solicitud del checkbox en vivo...")
+        _human_pause(page, 250, 600)
+        pac_btn.first.click()
+        page.wait_for_timeout(_jitter_ms(1100, 450))
+
+        confirm_btn = page.get_by_role("button", name=re.compile(r"Aceptar|Confirmar|S[íi]", re.I))
+        if confirm_btn.count() > 0 and confirm_btn.first.is_visible():
+            _human_pause(page, 200, 500)
+            confirm_btn.first.click()
+            page.wait_for_timeout(_jitter_ms(1200, 400))
+        else:
+            page.wait_for_timeout(_jitter_ms(1500, 400))
+    finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
+
+    for r in pac_responses:
+        if r["status"] >= 400:
+            modal_err = _extract_globalapp_modal_error(page)
+            detail = (r.get("body") or "").strip() or modal_err or f"HTTP {r['status']}"
+            log(f"[Arco en C] GlobalApp rechazó PAC (HTTP {r['status']}): {detail}")
+            return False, f"GlobalApp rechazó PAC (HTTP {r['status']}): {detail}"
+
+    for r in pac_responses:
+        if 200 <= r["status"] < 300:
+            log(f"[Arco en C] PAC confirmado por GlobalApp (HTTP {r['status']}).")
+            return True, None
+
+    modal_err = _extract_globalapp_modal_error(page)
+    if modal_err:
+        log(f"[Arco en C] Modal de error tras pulsar PAC: {modal_err}")
+        return False, f"GlobalApp PAC: {modal_err}"
+
+    log("[Arco en C] Aviso: no se capturó respuesta HTTP send-to-pac tras pulsar PAC.")
+    return True, None
+
+
 def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = None) -> dict:
     """
     Automates registration of practice 340907 (Arco en C) inside Internaciones -> Prestaciones:
@@ -1798,21 +1867,17 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
         grid_340907 = page.get_by_role("gridcell", name="340907")
         if grid_340907.count() > 0:
             log("[Arco en C] La práctica 340907 ya se encuentra cargada en la internación. Se omite para evitar duplicados.")
+            pac_ok = True
+            pac_err = None
             if trigger_pac:
                 try:
                     grid_340907.first.click()
                     page.wait_for_timeout(500)
-                    pac_btn = page.get_by_role("button", name=re.compile(r"PAC"))
-                    if pac_btn.count() > 0 and pac_btn.first.is_visible():
-                        log("[Arco en C] Pulsando botón PAC a solicitud del checkbox en vivo...")
-                        pac_btn.first.click()
-                        page.wait_for_timeout(1000)
-                        confirm_btn = page.get_by_role("button", name=re.compile(r"Aceptar|Confirmar|S[íi]", re.I))
-                        if confirm_btn.count() > 0 and confirm_btn.first.is_visible():
-                            confirm_btn.first.click()
-                            page.wait_for_timeout(800)
+                    pac_ok, pac_err = _trigger_pac_and_verify(page)
                 except Exception as e:
                     log(f"[Arco en C] Aviso asegurando PAC en registro previo: {e}")
+                    pac_ok = False
+                    pac_err = str(e)
             else:
                 log("[Arco en C] Verificación al guardar ficha: práctica presente. NO se pulsa PAC (worklist solo al tildar checkbox).")
 
@@ -1822,6 +1887,8 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
                     salir_btn.first.click()
             except Exception:
                 pass
+            if not pac_ok:
+                return {"success": False, "alreadyExisted": True, "error": pac_err}
             return {"success": True, "alreadyExisted": True}
 
         # 6. Si no existe, agregar práctica 340907
@@ -1900,6 +1967,8 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
         page.wait_for_timeout(_jitter_ms(2300, 600))
 
         # 7. Seleccionar fila 340907 y presionar PAC ÚNICAMENTE si trigger_pac es True (disparado desde checkbox)
+        pac_ok = True
+        pac_err = None
         if trigger_pac:
             cell_340907 = page.get_by_role("gridcell", name="340907")
             if cell_340907.count() > 0:
@@ -1907,17 +1976,7 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
                 cell_340907.first.click()
                 page.wait_for_timeout(_jitter_ms(700, 400))
 
-            pac_btn = page.get_by_role("button", name=re.compile(r"PAC"))
-            if pac_btn.count() > 0:
-                log("[Arco en C] Pulsando botón PAC a solicitud del checkbox en vivo...")
-                _human_pause(page, 250, 600)
-                pac_btn.first.click()
-                page.wait_for_timeout(_jitter_ms(1100, 450))
-                confirm_btn = page.get_by_role("button", name=re.compile(r"Aceptar|Confirmar|S[íi]", re.I))
-                if confirm_btn.count() > 0 and confirm_btn.first.is_visible():
-                    _human_pause(page, 200, 500)
-                    confirm_btn.first.click()
-                    page.wait_for_timeout(_jitter_ms(700, 350))
+            pac_ok, pac_err = _trigger_pac_and_verify(page)
         else:
             log("[Arco en C] Práctica 340907 cargada con éxito. NO se pulsa PAC (guardado de ficha técnica).")
 
@@ -1929,6 +1988,9 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
                 page.wait_for_timeout(800)
         except Exception:
             pass
+
+        if not pac_ok:
+            return {"success": False, "created": True, "error": pac_err}
 
         log("[Arco en C] Carga completada con éxito.")
         return {"success": True, "created": True}

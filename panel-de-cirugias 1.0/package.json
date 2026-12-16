@@ -1,7 +1,7 @@
 {
   "name": "panel-de-cirugias",
   "private": true,
-  "version": "3.13.86",
+  "version": "3.13.87",
   "type": "module",
   "main": "main.cjs",
   "scripts": {
@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "electron:dev": "concurrently \"vite\" \"electron .\"",
-    "electron:build": "vite build && electron-builder"
+    "electron:build": "vite build && electron-builder",
+    "check:release": "node scripts/pre_release_check.mjs"
   },
   "dependencies": {
     "@react-pdf/renderer": "^4.5.1",
