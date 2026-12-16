@@ -314,6 +314,18 @@ def relevar_cirugias(payload):
             return {"success": False, "error": f"Error autenticando/consultando GlobalApp: {str(e)}"}
 
     rows = (partes_data or {}).get("rows", [])
+    total_count = int((partes_data or {}).get("count") or len(rows))
+    page_num = 1
+    while len(rows) < total_count:
+        page_num += 1
+        url_page = url.replace("&page=1", f"&page={page_num}")
+        next_data = _ga_get_json(opener, url_page)
+        next_rows = (next_data or {}).get("rows", [])
+        if not next_rows:
+            break
+        rows.extend(next_rows)
+    if page_num > 1:
+        log(f"Se obtuvieron {len(rows)}/{total_count} partes quirúrgicos en {page_num} página(s).")
     log(f"Partes quirúrgicos recuperados en GlobalApp: {len(rows)}")
 
     # Médicos traumatólogos informados desde el Panel de Cirugías (quirofano.doctors)
@@ -380,11 +392,25 @@ def relevar_cirugias(payload):
         pac_fnac = pac.get("fechanacimiento", "") or ""
         pac_sexo = pac.get("sexo", "") or ""
 
+        def _to_art_date_time(raw_dt, fallback_date, fallback_time):
+            s = str(raw_dt or "").strip()
+            if not s:
+                return fallback_date, fallback_time
+            try:
+                clean = s.replace("Z", "+00:00")
+                dt = datetime.fromisoformat(clean)
+                if dt.tzinfo is not None and dt.utcoffset() == timedelta(0):
+                    dt = dt - timedelta(hours=3)
+                return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
+            except Exception:
+                d_part = s[:10] if len(s) >= 10 else fallback_date
+                t_part = s[11:16] if len(s) >= 16 else fallback_time
+                return d_part, t_part
+
         inicio_raw = str(p.get("inicio", ""))
         fin_raw = str(p.get("fin", ""))
-        fecha_cirugia = inicio_raw[:10] if len(inicio_raw) >= 10 else desde
-        hora_inicio = inicio_raw[11:16] if len(inicio_raw) >= 16 else "08:00"
-        hora_fin = fin_raw[11:16] if len(fin_raw) >= 16 else "09:00"
+        fecha_cirugia, hora_inicio = _to_art_date_time(inicio_raw, desde, "08:00")
+        _, hora_fin = _to_art_date_time(fin_raw, fecha_cirugia, "09:00")
 
         obra_social = p.get("cobertura", {}).get("nombre", "") or ""
 
@@ -699,26 +725,25 @@ def relevar_cirugias(payload):
         has_checkbox_25 = "25%" in recargo_checkbox_vals or bool(re.search(r'\b25\s*%\b', protocolo_text, re.IGNORECASE))
         has_checkbox_30 = "30%" in recargo_checkbox_vals or bool(re.search(r'\b30\s*%\b', protocolo_text, re.IGNORECASE))
 
-        # Lista de recargos únicos a aplicar
-        recargos_a_aplicar = [] # Tuplas de (porcentaje, etiqueta_motivo)
-
-        if has_checkbox_25:
-            # 25% = Radioscopía + Paciente Mayor de Edad
-            recargos_a_aplicar.append((25, "Recargo 25% (Radioscopía + Paciente Mayor de Edad)"))
-        else:
-            # Si tiene radioscopía (código 340907 o checkbox 5%)
-            if has_checkbox_5 or has_radioscopia_en_cirugia:
-                recargos_a_aplicar.append((5, "Recargo 5% (Utilización de Radioscopía en Quirófano)"))
-            # Si tiene sobrecargo por edad (checkbox 20%)
-            if has_checkbox_20:
-                recargos_a_aplicar.append((20, "Recargo 20% (Paciente Mayor de Edad)"))
-
-        if has_checkbox_30:
-            recargos_a_aplicar.append((30, "Recargo 30%"))
+        # Consolidar un único recargo y motivo para aplicar directamente en la fila de la prestación (sin duplicar código)
+        recargo_pct = 0
+        motivo_recargo = ""
+        if has_checkbox_25 or ((has_checkbox_5 or has_radioscopia_en_cirugia) and has_checkbox_20):
+            recargo_pct = 25
+            motivo_recargo = "IDI más Urgencia/Edad"
+        elif has_checkbox_20:
+            recargo_pct = 20
+            motivo_recargo = "Urgencia/Edad"
+        elif has_checkbox_5 or has_radioscopia_en_cirugia:
+            recargo_pct = 5
+            motivo_recargo = "IDI"
+        elif has_checkbox_30:
+            recargo_pct = 30
+            motivo_recargo = ""
 
         # Prácticas principales quirúrgicas:
         # Excluir radioscopía (340907) y excluir filas previas que vinieran con porcentajes de recargo (ej: 5%, 20%, 25%)
-        # Desduplicar por código para que NUNCA se compute dos veces el mismo procedimiento al 100%
+        # Desduplicar por código para que NUNCA se compute dos veces el mismo procedimiento
         prestaciones_quirurgicas = []
         codigos_principales_vistos = set()
 
@@ -742,31 +767,19 @@ def relevar_cirugias(payload):
 
         prestaciones_finales = []
         for p in prestaciones_quirurgicas:
+            es_radio = p["codigo"] == "340907"
             prestaciones_finales.append({
                 "codigo": p["codigo"],
                 "descripcion": p["descripcion"],
                 "porcentaje_especialista": 100,
                 "porcentaje_ayudante_1": 100,
                 "porcentaje_ayudante_2": 100,
+                "recargo": 0 if es_radio else recargo_pct,
+                "motivo_recargo": "" if es_radio else motivo_recargo,
                 "tipo": "principal"
             })
 
-        # Aplicar los recargos sobre TODAS las prácticas quirúrgicas cargadas al 100%
-        # Nota: las radioscopias nunca llevan recargo de 25% ni de 5%.
-        for p_base in list(prestaciones_finales):
-            if p_base["codigo"] == "340907":
-                continue  # Nunca aplicar recargo sobre la radioscopía en sí
-            for pct, etiqueta in recargos_a_aplicar:
-                prestaciones_finales.append({
-                    "codigo": p_base["codigo"],
-                    "descripcion": f"{p_base['descripcion']} ({etiqueta})",
-                    "porcentaje_especialista": pct,
-                    "porcentaje_ayudante_1": pct,
-                    "porcentaje_ayudante_2": pct,
-                    "tipo": "recargo"
-                })
-
-        recargo_display = ", ".join(f"{pct}%" for pct, _ in recargos_a_aplicar) if recargos_a_aplicar else ""
+        recargo_display = f"{recargo_pct}%" if recargo_pct else ""
 
         # Formar el texto de Tratamiento con la descripción de los códigos utilizados como práctica/s
         descripciones_practicas = []
@@ -1086,13 +1099,20 @@ def transfer_aoter(payload):
                         prestaciones = [{"codigo": surg.get("codigo_aoter")}]
 
                     log(f"  Cargando {len(prestaciones)} línea(s) de prestación en SGAPI...")
+                    motivos_por_pct = {
+                        5: "IDI",
+                        20: "Urgencia/Edad",
+                        25: "IDI más Urgencia/Edad",
+                    }
                     for p_idx, prest in enumerate(prestaciones):
                         cod = prest.get("codigo")
-                        pct = prest.get("porcentaje_especialista", 100)
+                        pct = int(prest.get("porcentaje_especialista") or 100)
+                        recargo_val = int(prest.get("recargo") or (pct if pct in (5, 20, 25, 30) else 0))
+                        motivo_recargo = (prest.get("motivo_recargo") or motivos_por_pct.get(recargo_val, "")).strip()
                         if not cod:
                             continue
 
-                        log(f"    [{p_idx + 1}/{len(prestaciones)}] Ingresando código {cod} ({pct}%)...")
+                        log(f"    [{p_idx + 1}/{len(prestaciones)}] Ingresando código {cod}" + (f" (Recargo {recargo_val}% - {motivo_recargo})..." if recargo_val else "..."))
                         cod_elem = page.locator('#codPrestacion')
                         cod_elem.wait_for(state="visible", timeout=10000)
                         cod_elem.fill(str(cod))
@@ -1100,15 +1120,24 @@ def transfer_aoter(payload):
                         cod_elem.press('Enter')
                         page.wait_for_timeout(2500)
 
-                        # Si el porcentaje es distinto a 100% (recargo), ajustar PRecargo{p_idx}
-                        if pct and int(pct) != 100:
+                        # Si tiene recargo (> 0), completar PRecargo{p_idx} y Motivo de Recargo (PPorc{p_idx}_*)
+                        if recargo_val > 0:
                             page.evaluate('''(data) => {
                                 const recInp = document.getElementById("PRecargo" + data.idx);
                                 if (recInp) {
-                                    recInp.value = String(data.pct);
+                                    recInp.value = String(data.recargo);
+                                    recInp.dispatchEvent(new Event("input", { bubbles: true }));
                                     recInp.dispatchEvent(new Event("change", { bubbles: true }));
                                 }
-                            }''', {"idx": p_idx, "pct": pct})
+                                if (data.motivo) {
+                                    const motivoInps = document.querySelectorAll("[id^='PPorc" + data.idx + "_']");
+                                    motivoInps.forEach(inp => {
+                                        inp.value = data.motivo;
+                                        inp.dispatchEvent(new Event("input", { bubbles: true }));
+                                        inp.dispatchEvent(new Event("change", { bubbles: true }));
+                                    });
+                                }
+                            }''', {"idx": p_idx, "recargo": recargo_val, "motivo": motivo_recargo})
                             page.wait_for_timeout(500)
 
                     # 6.b Asignar Efectores Ayudantes en todas las líneas de la tabla
