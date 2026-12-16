@@ -161,23 +161,39 @@ def _build_globalapp_opener(token_cookie: str = ""):
     return opener, cj
 
 
-def _ga_get_json(opener, url: str, retries: int = 4, base_delay: float = 3.0):
-    """GET JSON a GlobalApp con reintento y backoff ante HTTP 429 / 502 / 503 / 504 o timeout."""
-    for attempt in range(retries + 1):
+def _ga_get_json(opener, url: str, retries: int = 3, base_delay: float = 3.0):
+    """GET JSON a GlobalApp con espera directa ante HTTP 429 y backoff corto ante 502/503/504 o timeout."""
+    short_waits = [3, 10, 20]
+    max_attempts = max(retries, 3) + 1
+    for attempt in range(max_attempts):
         try:
             req = urllib.request.Request(url)
             return json.loads(opener.open(req, timeout=20).read().decode("utf-8"))
         except urllib.error.HTTPError as he:
-            if he.code in (429, 502, 503, 504) and attempt < retries:
-                wait_s = base_delay * (2 ** attempt)
-                log(f"  [Retry {attempt + 1}/{retries}] GlobalApp HTTP {he.code}, esperando {wait_s:.0f}s...")
+            if he.code == 429 and attempt < 2:
+                wait_s = 25.0
+                if he.headers:
+                    ra = he.headers.get("Retry-After")
+                    if ra:
+                        try:
+                            parsed = float(ra)
+                            if parsed > 0:
+                                wait_s = parsed
+                        except ValueError:
+                            pass
+                log(f"  [Retry {attempt + 1}/2] GlobalApp HTTP 429 (rate limit), esperando {wait_s:.0f}s...")
+                time.sleep(wait_s)
+                continue
+            if he.code in (502, 503, 504) and attempt < len(short_waits):
+                wait_s = short_waits[attempt]
+                log(f"  [Retry {attempt + 1}/{len(short_waits)}] GlobalApp HTTP {he.code}, esperando {wait_s:.0f}s...")
                 time.sleep(wait_s)
                 continue
             raise
         except (urllib.error.URLError, TimeoutError) as ue:
-            if attempt < retries:
-                wait_s = base_delay * (2 ** attempt)
-                log(f"  [Retry {attempt + 1}/{retries}] Error de red/timeout GlobalApp ({ue}), esperando {wait_s:.0f}s...")
+            if attempt < len(short_waits):
+                wait_s = short_waits[attempt]
+                log(f"  [Retry {attempt + 1}/{len(short_waits)}] Error de red/timeout GlobalApp ({ue}), esperando {wait_s:.0f}s...")
                 time.sleep(wait_s)
                 continue
             raise
