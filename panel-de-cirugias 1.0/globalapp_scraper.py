@@ -1776,6 +1776,50 @@ def _trigger_pac_and_verify(page) -> tuple[bool, str | None]:
     return True, None
 
 
+def _select_best_internacion_row(page, dni: str, patient_name: str, log_prefix: str = "[Arco en C]"):
+    """
+    Scans all matching internacion rows for the patient and prioritizes:
+    1. Open internaciones (no egreso date: <= 1 dd/mm/yyyy date in row_text)
+    2. Highest NRO. INT. (most recent internacion)
+    Returns (matching_row, discrepancy_error).
+    """
+    rows = page.locator("[role='row'], tbody tr, .vs-table--tbody-table tbody tr, tr")
+    candidates = []
+    discrepancy_error = None
+
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        try:
+            row_text = row.inner_text().strip()
+        except Exception:
+            continue
+
+        if not row_text or "No hay datos" in row_text or "Buscar" in row_text:
+            continue
+
+        is_match, reason, msg = validate_patient_identity(dni, patient_name, row_text)
+        if is_match:
+            m_nro = re.match(r"^\s*(\d+)", row_text)
+            nro_int = int(m_nro.group(1)) if m_nro else -1
+            dates_count = len(re.findall(r"\b\d{2}/\d{2}/\d{4}\b", row_text))
+            is_open = dates_count <= 1
+            candidates.append((is_open, nro_int, i, row))
+        elif reason == "DISCREPANCY":
+            discrepancy_error = msg
+
+    if not candidates:
+        return None, discrepancy_error
+
+    if len(candidates) > 1:
+        candidates.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+        best = candidates[0]
+        summary = [(c[1], "abierta" if c[0] else "egresada") for c in candidates]
+        log(f"{log_prefix} Múltiples internaciones encontradas ({summary}); seleccionando NRO. INT. {best[1]} ({'abierta' if best[0] else 'egresada'}).")
+        return best[3], None
+
+    return candidates[0][3], None
+
+
 def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = None) -> dict:
     """
     Automates registration of practice 340907 (Arco en C) inside Internaciones -> Prestaciones:
@@ -1829,27 +1873,8 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
         page.get_by_role("button", name=re.compile(r"Buscar")).click()
         page.wait_for_timeout(_jitter_ms(2800, 700))
 
-        # 4. DOBLE CHEQUEO ESTRICTO DE LA FILA EN LA GRILLA (DNI EXACTO + NOMBRE)
-        rows = page.locator("[role='row'], tbody tr, .vs-table--tbody-table tbody tr, tr")
-        matching_row = None
-        discrepancy_error = None
-
-        for i in range(rows.count()):
-            row = rows.nth(i)
-            try:
-                row_text = row.inner_text().strip()
-            except Exception:
-                continue
-
-            if not row_text or "No hay datos" in row_text or "Buscar" in row_text:
-                continue
-
-            is_match, reason, msg = validate_patient_identity(dni, patient_name, row_text)
-            if is_match:
-                matching_row = row
-                break
-            elif reason == "DISCREPANCY":
-                discrepancy_error = msg
+        # 4. DOBLE CHEQUEO ESTRICTO DE LA FILA EN LA GRILLA (DNI EXACTO + NOMBRE, PRIORIZANDO ABIERTA Y MAYOR NRO. INT.)
+        matching_row, discrepancy_error = _select_best_internacion_row(page, dni, patient_name, "[Arco en C]")
 
         if discrepancy_error and not matching_row:
             log(f"[Arco en C] {discrepancy_error}")
@@ -1961,10 +1986,39 @@ def sync_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = Non
         page.get_by_role("button", name="Agregar", exact=True).click()
         page.wait_for_timeout(_jitter_ms(1100, 450))
 
-        # Pulsar Guardar
-        _human_pause(page, 300, 700)
-        page.get_by_role("button", name="Guardar").click()
-        page.wait_for_timeout(_jitter_ms(2300, 600))
+        # Pulsar Guardar y validar respuesta HTTP (bulk-create)
+        save_responses = []
+
+        def on_save_response(resp):
+            try:
+                url = resp.url or ""
+                if "internaciones-prestaciones" in url and ("bulk-create" in url or resp.status >= 400):
+                    body = ""
+                    try:
+                        body = resp.text()
+                    except Exception:
+                        body = ""
+                    save_responses.append({"status": resp.status, "url": url, "body": body})
+            except Exception:
+                pass
+
+        page.on("response", on_save_response)
+        try:
+            _human_pause(page, 300, 700)
+            page.get_by_role("button", name="Guardar").click()
+            page.wait_for_timeout(_jitter_ms(2300, 600))
+        finally:
+            try:
+                page.remove_listener("response", on_save_response)
+            except Exception:
+                pass
+
+        for r in save_responses:
+            if r["status"] >= 400:
+                modal_err = _extract_globalapp_modal_error(page)
+                detail = (r.get("body") or "").strip() or modal_err or f"HTTP {r['status']}"
+                log(f"[Arco en C] GlobalApp rechazó Guardar prestación (HTTP {r['status']}): {detail}")
+                return {"success": False, "error": f"GlobalApp rechazó Guardar prestación (HTTP {r['status']}): {detail}"}
 
         # 7. Seleccionar fila 340907 y presionar PAC ÚNICAMENTE si trigger_pac es True (disparado desde checkbox)
         pac_ok = True
@@ -2063,27 +2117,8 @@ def revert_arco_en_c_in_internaciones(page, payload: dict, diagnostics: dict = N
         search_box.press("Enter")
         page.wait_for_timeout(_jitter_ms(2300, 600))
 
-        # 4. DOBLE CHEQUEO ESTRICTO EN REVERSIÓN (DNI EXACTO + NOMBRE)
-        rows = page.locator("[role='row'], tbody tr, .vs-table--tbody-table tbody tr, tr")
-        matching_row = None
-        discrepancy_error = None
-
-        for i in range(rows.count()):
-            row = rows.nth(i)
-            try:
-                row_text = row.inner_text().strip()
-            except Exception:
-                continue
-
-            if not row_text or "No hay datos" in row_text or "Buscar" in row_text:
-                continue
-
-            is_match, reason, msg = validate_patient_identity(dni, patient_name, row_text)
-            if is_match:
-                matching_row = row
-                break
-            elif reason == "DISCREPANCY":
-                discrepancy_error = msg
+        # 4. DOBLE CHEQUEO ESTRICTO EN REVERSIÓN (DNI EXACTO + NOMBRE, PRIORIZANDO ABIERTA Y MAYOR NRO. INT.)
+        matching_row, discrepancy_error = _select_best_internacion_row(page, dni, patient_name, "[Arco en C Revert]")
 
         if discrepancy_error and not matching_row:
             log(f"[Arco en C Revert] {discrepancy_error}")
