@@ -977,24 +977,46 @@ def transfer_aoter(payload):
                         page.wait_for_timeout(2000)
 
                         page.evaluate('''(pData) => {
-                            if ($("#agregarEntidad").is(":visible")) {
+                            const esNuevo = $("#btnAltaPaciente").is(":visible") || (typeof _modalModo !== "undefined" && _modalModo === "nuevo");
+                            if ($("#agregarEntidad").is(":visible") && esNuevo) {
                                 $("#nombre").val(pData.nombre);
                                 $("#cod_en_OS").val(pData.dni);
                                 $("#num_doc").val(pData.dni);
                                 $("#fecha_nac").val(pData.fnac);
                                 $("#sexo").dropdown("set selected", pData.sexo);
-                                if (typeof guardarPaciente === "function") guardarPaciente();
-                                else if (typeof _confirmarUsarPaciente === "function") _confirmarUsarPaciente();
-                                $("#agregarEntidad").modal("hide");
+                                if (!$("#tipdoc").val()) {
+                                    const $optDNI = $("#tipdoc option").filter(function() {
+                                        return $(this).text().trim().replace(/\\./g, "").toUpperCase() === "DNI";
+                                    });
+                                    if ($optDNI.length) $("#tipdoc").dropdown("set selected", $optDNI.val());
+                                }
+                                if (!$("#cod_convenio").val() || $("#cod_convenio").val() === "-1") {
+                                    const convVal = $("#convenio").val();
+                                    if (convVal && convVal !== "-1") $("#cod_convenio").dropdown("set selected", convVal);
+                                }
+                                if (typeof guardarNuevoPaciente === "function") {
+                                    guardarNuevoPaciente();
+                                } else {
+                                    $("#btnAltaPaciente").click();
+                                }
                             } else {
-                                if (typeof _confirmarUsarPaciente === "function") {
-                                    _confirmarUsarPaciente();
-                                } else if (typeof usarPacienteExistente === "function") {
+                                if (typeof usarPacienteExistente === "function") {
                                     usarPacienteExistente();
+                                } else if (typeof _confirmarUsarPaciente === "function") {
+                                    _confirmarUsarPaciente();
                                 }
                             }
                         }''', {"nombre": pac_nom_target, "dni": dni, "fnac": pac_fnac_target, "sexo": pac_sexo_target})
-                        page.wait_for_timeout(1500)
+                        try:
+                            page.wait_for_function('() => ($("#afiliado").val() || "").trim() !== ""', timeout=10000)
+                        except Exception:
+                            err_pac = page.evaluate('''() => {
+                                const msg = ($("#avisoBusqueda_texto").text() || "").trim();
+                                const alerts = Array.from(document.querySelectorAll(".alertify-notifier .ajs-message"))
+                                    .map(el => (el.innerText || "").trim()).filter(Boolean).join(" | ");
+                                return [alerts, msg].filter(Boolean).join(" — ");
+                            }''')
+                            raise RuntimeError(f"No se pudo crear/seleccionar el paciente DNI {dni} en SGAPI ({err_pac or 'afiliado vacío'})")
 
                     # Calcular edad del paciente en años
                     edad_anios = 50
@@ -1032,7 +1054,7 @@ def transfer_aoter(payload):
                             if ($("#edadPaciente").text() === "-" || !$("#edadPaciente").text()) $("#edadPaciente").text(pData.edad + " años");
                         }
                         if ($("#afiliadoText").val() === "") $("#afiliadoText").val(pData.nombre);
-                        if ($("#agregarEntidad").is(":visible")) $("#agregarEntidad").modal("hide");
+                        if ($("#afiliado").val() && $("#agregarEntidad").is(":visible")) $("#agregarEntidad").modal("hide");
                     }''', {"dni": dni, "nombre": pac_nom_target, "edad": edad_anios})
 
                     # 5. Diagnóstico y Tratamiento
