@@ -992,8 +992,8 @@ def transfer_aoter(payload):
                     page.evaluate('$("#solicitante").dropdown("set selected", "S518");')
                     page.wait_for_timeout(800)
 
-                    # 3. Ficha NUC y Horas
-                    nuc = surg.get("paciente_nuc") or surg.get("paciente_dni") or ""
+                    # 3. Ficha NUC y Horas (NUC solo si viene informado, sin usar DNI como fallback)
+                    nuc = (surg.get("paciente_nuc") or "").strip()
                     if nuc:
                         page.locator('#nroNUC').fill(str(nuc))
 
@@ -1043,13 +1043,27 @@ def transfer_aoter(payload):
                                     $("#btnAltaPaciente").click();
                                 }
                             } else {
-                                if (typeof _confirmarUsarPaciente === "function") {
+                                if (!($("#cod_en_OS").val() || "").trim() && pData.dni) {
+                                    $("#cod_en_OS").val(pData.dni).trigger("input").trigger("change");
+                                    if (typeof guardarCambiosPaciente === "function") {
+                                        guardarCambiosPaciente();
+                                    } else if (typeof _confirmarUsarPaciente === "function") {
+                                        _confirmarUsarPaciente();
+                                    }
+                                } else if (typeof _confirmarUsarPaciente === "function") {
                                     _confirmarUsarPaciente();
                                 } else if (typeof usarPacienteExistente === "function") {
                                     usarPacienteExistente();
                                 }
                             }
                         }''', {"nombre": pac_nom_target, "dni": dni, "fnac": pac_fnac_target, "sexo": pac_sexo_target})
+                        page.wait_for_timeout(1500)
+                        page.evaluate('''() => {
+                            if (!($("#afiliado").val() || "").trim() && $("#agregarEntidad").is(":visible")) {
+                                if (typeof _confirmarUsarPaciente === "function") _confirmarUsarPaciente();
+                                else if (typeof usarPacienteExistente === "function") usarPacienteExistente();
+                            }
+                        }''')
                         try:
                             page.wait_for_function('() => ($("#afiliado").val() || "").trim() !== ""', timeout=10000)
                         except Exception:
