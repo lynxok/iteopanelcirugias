@@ -725,6 +725,20 @@ def relevar_cirugias(payload):
         has_checkbox_25 = "25%" in recargo_checkbox_vals or bool(re.search(r'\b25\s*%\b', protocolo_text, re.IGNORECASE))
         has_checkbox_30 = "30%" in recargo_checkbox_vals or bool(re.search(r'\b30\s*%\b', protocolo_text, re.IGNORECASE))
 
+        # También detectar recargo si alguna fila de GlobalApp vino con porcentaje_especialista en (5, 20, 25, 30)
+        for _p in prestaciones:
+            if str(_p.get("codigo") or "").strip() == "340907":
+                continue
+            _pct_e = _p.get("porcentaje_especialista")
+            if _pct_e == 5:
+                has_checkbox_5 = True
+            elif _pct_e == 20:
+                has_checkbox_20 = True
+            elif _pct_e == 25:
+                has_checkbox_25 = True
+            elif _pct_e == 30:
+                has_checkbox_30 = True
+
         # Consolidar un único recargo y motivo para aplicar directamente en la fila de la prestación (sin duplicar código)
         recargo_pct = 0
         motivo_recargo = ""

@@ -1664,6 +1664,14 @@ export const Tripticos: React.FC = () => {
                                       <span className="ml-auto font-bold text-emerald-700 bg-emerald-50 px-1 rounded text-[10px]">
                                         {pr.porcentaje_especialista}%
                                       </span>
+                                      {Number(pr.recargo || 0) > 0 && (
+                                        <span
+                                          className="font-bold text-amber-800 bg-amber-100 px-1 rounded text-[10px]"
+                                          title={pr.motivo_recargo || 'Recargo'}
+                                        >
+                                          +{pr.recargo}%
+                                        </span>
+                                      )}
                                       <button
                                         type="button"
                                         onClick={(e) => {
@@ -2473,6 +2481,31 @@ export const Tripticos: React.FC = () => {
                                       max={100}
                                     />
                                   </div>
+                                  <div className="flex items-center gap-1">
+                                    <span className="text-[10px] text-amber-600 font-bold">Rec%:</span>
+                                    <input
+                                      type="number"
+                                      value={Number(p.recargo || 0)}
+                                      onChange={e => {
+                                        const rec = Number(e.target.value);
+                                        handleUpdatePracticeField(selectedItemForDetail.id, idx, 'recargo', rec);
+                                        const autoMotivo = rec === 5 ? 'IDI' : rec === 20 ? 'Urgencia/Edad' : rec === 25 ? 'IDI más Urgencia/Edad' : rec === 0 ? '' : (p.motivo_recargo || '');
+                                        handleUpdatePracticeField(selectedItemForDetail.id, idx, 'motivo_recargo', autoMotivo);
+                                      }}
+                                      className="w-12 text-center text-xs font-bold bg-white border border-amber-300 rounded px-1 py-0.5 text-amber-800 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                                      min={0}
+                                      max={100}
+                                    />
+                                  </div>
+                                  {Number(p.recargo || 0) > 0 && (
+                                    <input
+                                      type="text"
+                                      value={p.motivo_recargo || ''}
+                                      onChange={e => handleUpdatePracticeField(selectedItemForDetail.id, idx, 'motivo_recargo', e.target.value)}
+                                      placeholder="Motivo recargo"
+                                      className="w-32 text-xs bg-white border border-amber-300 rounded px-1.5 py-0.5 text-amber-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                                    />
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => handleRemovePractice(selectedItemForDetail.id, idx)}
@@ -2490,6 +2523,11 @@ export const Tripticos: React.FC = () => {
                                   {p.porcentaje_ayudante_1 && (
                                     <span className="text-[10px] font-bold bg-blue-100 text-blue-800 px-1.5 py-0.5 rounded">
                                       Ayu: {p.porcentaje_ayudante_1}%
+                                    </span>
+                                  )}
+                                  {Number(p.recargo || 0) > 0 && (
+                                    <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded">
+                                      Rec: +{p.recargo}%{p.motivo_recargo ? ` (${p.motivo_recargo})` : ''}
                                     </span>
                                   )}
                                 </>

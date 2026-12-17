@@ -16,7 +16,8 @@ export interface TripticoPrestacion {
   porcentaje_especialista: number;
   porcentaje_ayudante_1?: number;
   porcentaje_ayudante_2?: number;
-  recargo?: string;
+  recargo?: number | string;
+  motivo_recargo?: string;
 }
 
 export interface TripticoAdjunto {
@@ -58,7 +59,8 @@ export interface TripticoCirugia {
   diagnostico: string;
   tratamiento: string;
   protocolo_operatorio: string;
-  recargo?: string; // '5%', '20%', '25%', '30%' o 'S'
+  recargo?: number | string;
+  motivo_recargo?: string; // '5%', '20%', '25%', '30%' o 'S'
   prestaciones: TripticoPrestacion[];
   adjuntos: TripticoAdjunto[];
   selected: boolean;
@@ -91,7 +93,8 @@ export interface TripticoSyncHistoryItem {
   diagnostico: string;
   tratamiento: string;
   protocolo_operatorio: string;
-  recargo?: string;
+  recargo?: number | string;
+  motivo_recargo?: string;
   adjuntos_count: number;
   orden_triptico_aoter?: string;
   synced_at: string;
