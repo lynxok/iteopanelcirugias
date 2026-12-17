@@ -1029,10 +1029,10 @@ def transfer_aoter(payload):
                                     $("#btnAltaPaciente").click();
                                 }
                             } else {
-                                if (typeof usarPacienteExistente === "function") {
-                                    usarPacienteExistente();
-                                } else if (typeof _confirmarUsarPaciente === "function") {
+                                if (typeof _confirmarUsarPaciente === "function") {
                                     _confirmarUsarPaciente();
+                                } else if (typeof usarPacienteExistente === "function") {
+                                    usarPacienteExistente();
                                 }
                             }
                         }''', {"nombre": pac_nom_target, "dni": dni, "fnac": pac_fnac_target, "sexo": pac_sexo_target})
@@ -1094,9 +1094,33 @@ def transfer_aoter(payload):
                     page.wait_for_timeout(500)
 
                     # 6. Prestaciones AOTER y Recargos por porcentaje
-                    prestaciones = surg.get("prestaciones", [])
-                    if not prestaciones and surg.get("codigo_aoter"):
-                        prestaciones = [{"codigo": surg.get("codigo_aoter")}]
+                    prestaciones_raw = surg.get("prestaciones", [])
+                    if not prestaciones_raw and surg.get("codigo_aoter"):
+                        prestaciones_raw = [{"codigo": surg.get("codigo_aoter")}]
+
+                    # Desduplicar por código manteniendo el mayor recargo/motivo (por si vienen de un relevamiento previo)
+                    prestaciones = []
+                    _seen_cods = {}
+                    for _p in prestaciones_raw:
+                        _c = str(_p.get("codigo") or "").strip()
+                        if not _c:
+                            continue
+                        _pct = int(_p.get("porcentaje_especialista") or 100)
+                        _rec = int(_p.get("recargo") or (_pct if _pct in (5, 20, 25, 30) else 0))
+                        _mot = (_p.get("motivo_recargo") or "").strip()
+                        if _c in _seen_cods:
+                            _prev = _seen_cods[_c]
+                            if _rec > int(_prev.get("recargo") or 0):
+                                _prev["recargo"] = _rec
+                            if _mot and not _prev.get("motivo_recargo"):
+                                _prev["motivo_recargo"] = _mot
+                        else:
+                            _item = dict(_p)
+                            _item["recargo"] = _rec
+                            if _mot:
+                                _item["motivo_recargo"] = _mot
+                            _seen_cods[_c] = _item
+                            prestaciones.append(_item)
 
                     log(f"  Cargando {len(prestaciones)} línea(s) de prestación en SGAPI...")
                     motivos_por_pct = {
@@ -1215,7 +1239,7 @@ def transfer_aoter(payload):
                         modal_vp.wait_for(state="visible", timeout=8000)
                     except Exception:
                         err_txt = page.evaluate('''() => {
-                            const sels = ['.ui.error.message', '.ui.modal.visible', '.alert', '#mensajesError', '.error.message'];
+                            const sels = ['.alertify-notifier .ajs-message', '.ui.error.message', '.ui.modal.visible', '.alert', '#mensajesError', '.error.message'];
                             const msgs = [];
                             for (const s of sels) {
                                 document.querySelectorAll(s).forEach(el => {
