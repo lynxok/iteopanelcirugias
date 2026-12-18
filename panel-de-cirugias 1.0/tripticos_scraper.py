@@ -977,6 +977,14 @@ def transfer_aoter(payload):
                 pac_nombre = surg.get("paciente_nombre", "Paciente")
                 fecha = surg.get("fecha_cirugia", "")
                 surg_id = surg.get("id")
+                captured_dialogs = []
+                def _on_dialog(d):
+                    captured_dialogs.append(f"{d.type}: {d.message}")
+                    try:
+                        d.accept()
+                    except Exception:
+                        pass
+                page.on("dialog", _on_dialog)
 
                 log(f"[{s_idx}/{len(doc_surgeries)}] Cargando tríptico: {pac_nombre} ({fecha})...")
 
@@ -1011,10 +1019,15 @@ def transfer_aoter(payload):
                     page.evaluate('$("#solicitante").dropdown("set selected", "S518");')
                     page.wait_for_timeout(800)
 
-                    # 3. Ficha NUC, Fecha de Orden y Horas (NUC solo si viene informado, sin usar DNI como fallback)
+                    # 3. Ficha NUC / Nro. Siniestro y Horas
+                    # En OSER va el NUC (si viene informado); en cualquier otra cobertura va el DNI si no hay NUC
+                    is_oser = "OSER" in (os_target or "").upper()
                     nuc = (surg.get("paciente_nuc") or "").strip()
+                    if not is_oser and not nuc:
+                        nuc = (surg.get("paciente_dni") or "").strip()
                     if nuc:
                         page.locator('#nroNUC').fill(str(nuc))
+                        log(f"  Nro. Siniestro/NUC configurado: {nuc}")
 
                     if fecha:
                         fecha_orden_res = page.evaluate('''(isoDate) => {
@@ -1313,14 +1326,13 @@ def transfer_aoter(payload):
                         if page.locator('#modalVistaPreviaTriptico').is_visible():
                             break
                         handled_warning = page.evaluate('''() => {
-                            const specific = document.querySelector("#modalAyudantiaSinEfector");
-                            const candidates = specific ? [specific] : Array.from(document.querySelectorAll(".ui.modal.visible, .modal.visible, .swal2-container"));
+                            const candidates = Array.from(document.querySelectorAll("#modalAyudantiaSinEfector, .ui.modal.visible, .ui.dimmer.visible .ui.modal, .modal.visible, .swal2-container"));
                             for (const m of candidates) {
                                 const st = window.getComputedStyle(m);
                                 if (st.display === "none" || st.visibility === "hidden") continue;
                                 const txt = (m.innerText || "").toLowerCase();
-                                if (m.id === "modalAyudantiaSinEfector" || txt.includes("ayudant")) {
-                                    const btns = Array.from(m.querySelectorAll(".button, button, a.button"));
+                                if (txt.includes("ayudant")) {
+                                    const btns = Array.from(m.querySelectorAll(".button, button, a.button, .ui.green.button, .ui.positive.button"));
                                     const okBtn = btns.find(b => /continuar|aceptar/i.test((b.innerText || "").trim()));
                                     if (okBtn) {
                                         okBtn.click();
@@ -1341,7 +1353,7 @@ def transfer_aoter(payload):
                         modal_vp.wait_for(state="visible", timeout=8000)
                     except Exception:
                         err_txt = page.evaluate('''() => {
-                            const sels = ['.alertify-notifier .ajs-message', '.ui.error.message', '.ui.modal.visible', '.alert', '#mensajesError', '.error.message'];
+                            const sels = ['.alertify-notifier .ajs-message', '.ui.error.message', '.ui.modal.visible', '.alert', '#mensajesError', '.error.message', '.ui.pointing.red.label', '.ui.red.basic.label'];
                             const msgs = [];
                             for (const s of sels) {
                                 document.querySelectorAll(s).forEach(el => {
@@ -1352,8 +1364,31 @@ def transfer_aoter(payload):
                                     }
                                 });
                             }
+                            const errFields = [];
+                            document.querySelectorAll('.field.error').forEach(f => {
+                                const lbl = f.querySelector('label');
+                                const inp = f.querySelector('input, select, textarea');
+                                const name = (lbl ? lbl.innerText : '') || (inp ? (inp.id || inp.name) : '');
+                                if (name.trim()) errFields.push(name.trim());
+                            });
+                            if (errFields.length) msgs.push('Campos en rojo: ' + errFields.join(', '));
+                            const osSel = document.getElementById('os');
+                            const convSel = document.getElementById('convenio');
+                            const fOrd = document.getElementById('fechaOrden');
+                            const prestRows = document.querySelectorAll("[id^='PRecargo']").length;
+                            const osVal = osSel ? (osSel.options[osSel.selectedIndex]?.text || osSel.value || '') : 'N/A';
+                            const convVal = convSel ? (convSel.options[convSel.selectedIndex]?.text || convSel.value || '') : 'N/A';
+                            const fOrdVal = fOrd ? fOrd.value : 'N/A';
+                            msgs.push(`Estado[OS=${osVal} | Conv=${convVal} | FechaOrden=${fOrdVal} | Prestaciones=${prestRows}]`);
                             return msgs.join(' | ');
                         }''')
+                        if captured_dialogs:
+                            err_txt = f"Dialogs: {' ; '.join(captured_dialogs)} | {err_txt}"
+                        if payload.get("debug_screenshot_path"):
+                            try:
+                                page.screenshot(path=payload["debug_screenshot_path"], full_page=True)
+                            except Exception:
+                                pass
                         detail = f" Detalle: {err_txt}" if err_txt else ""
                         if show_browser and payload.get("pause_on_error"):
                             log("  [PAUSA] Ventana detenida en la pantalla de error. Cerrá el navegador cuando termines de inspeccionar.")
