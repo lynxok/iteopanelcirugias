@@ -56,6 +56,7 @@ export const Tripticos: React.FC = () => {
   });
   const [professionals, setProfessionals] = useState<AoterProfessional[]>([]);
   const [history, setHistory] = useState<TripticoSyncHistoryItem[]>([]);
+  const [dismissedIds, setDismissedIds] = useState<string[]>([]);
 
   // Estados de carga y ejecución
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -227,6 +228,31 @@ export const Tripticos: React.FC = () => {
           } catch (e) {}
         }
       }
+
+      // Cargar cirugías descartadas manualmente
+      const { data: dismissedData } = await supabase
+        .schema('quirofano')
+        .from('admin_settings')
+        .select('value')
+        .eq('key', 'tripticos_dismissed_ids')
+        .maybeSingle();
+
+      if (dismissedData?.value) {
+        try {
+          const parsed = JSON.parse(dismissedData.value);
+          if (Array.isArray(parsed)) setDismissedIds(parsed);
+        } catch (e) {
+          console.error('Error parseando tripticos_dismissed_ids:', e);
+        }
+      } else {
+        const localDismissed = localStorage.getItem('tripticos_dismissed_ids');
+        if (localDismissed) {
+          try {
+            const parsed = JSON.parse(localDismissed);
+            if (Array.isArray(parsed)) setDismissedIds(parsed);
+          } catch (e) {}
+        }
+      }
     } catch (err) {
       console.error('Error cargando settings de trípticos:', err);
     }
@@ -263,6 +289,33 @@ export const Tripticos: React.FC = () => {
         });
     } catch (err) {
       console.error('Error guardando tripticos_sync_history en Supabase:', err);
+    }
+  };
+
+  const saveDismissedIds = async (updated: string[]) => {
+    setDismissedIds(updated);
+    localStorage.setItem('tripticos_dismissed_ids', JSON.stringify(updated));
+    try {
+      await supabase
+        .schema('quirofano')
+        .from('admin_settings')
+        .upsert({
+          key: 'tripticos_dismissed_ids',
+          value: JSON.stringify(updated),
+          updated_at: new Date().toISOString()
+        });
+    } catch (err) {
+      console.error('Error guardando tripticos_dismissed_ids en Supabase:', err);
+    }
+  };
+
+  const handleDismissCirugia = (surg: TripticoCirugia) => {
+    if (!confirm(`¿Eliminar la cirugía de ${surg.paciente_nombre} (${surg.fecha_cirugia})? No volverá a aparecer en futuros relevamientos.`)) {
+      return;
+    }
+    setCirugias(prev => prev.filter(c => c.id !== surg.id));
+    if (!dismissedIds.includes(surg.id)) {
+      saveDismissedIds([...dismissedIds, surg.id]);
     }
   };
 
@@ -614,8 +667,18 @@ export const Tripticos: React.FC = () => {
         ]);
       }
 
+      const dismissedSet = new Set(dismissedIds);
+      const dismissedCount = nonParticularList.filter(s => dismissedSet.has(s.id)).length;
+      if (dismissedCount > 0) {
+        setLogs(prev => [
+          ...prev,
+          `[${new Date().toLocaleTimeString()}] ${dismissedCount} cirugía(s) omitida(s) por haber sido eliminadas manualmente.`
+        ]);
+      }
+
       const pendingList = nonParticularList.filter(s => {
         if (s.ya_cargada_aoter) return false;
+        if (dismissedSet.has(s.id)) return false;
         const key = `${s.fecha_cirugia}_${s.paciente_dni || s.paciente_nombre}`;
         return !syncedIds.has(key);
       });
@@ -1717,15 +1780,24 @@ export const Tripticos: React.FC = () => {
                               </button>
                             </td>
 
-                            {/* Botón Ver Detalle */}
+                            {/* Botón Ver Detalle y Eliminar */}
                             <td className="py-3 px-3 text-center print:hidden">
-                              <button
-                                onClick={() => setSelectedItemForDetail(surg)}
-                                className="p-1 rounded-lg hover:bg-slate-200 text-slate-500 hover:text-slate-900 transition-colors"
-                                title="Ver detalles completos del tríptico"
-                              >
-                                <span className="material-symbols-outlined text-base">visibility</span>
-                              </button>
+                              <div className="flex items-center justify-center gap-1">
+                                <button
+                                  onClick={() => setSelectedItemForDetail(surg)}
+                                  className="p-1 rounded-lg hover:bg-slate-200 text-slate-500 hover:text-slate-900 transition-colors"
+                                  title="Ver detalles completos del tríptico"
+                                >
+                                  <span className="material-symbols-outlined text-base">visibility</span>
+                                </button>
+                                <button
+                                  onClick={() => handleDismissCirugia(surg)}
+                                  className="p-1 rounded-lg hover:bg-rose-100 text-slate-400 hover:text-rose-600 transition-colors"
+                                  title="Eliminar de la lista (ya presentado / papel)"
+                                >
+                                  <span className="material-symbols-outlined text-base">delete</span>
+                                </button>
+                              </div>
                             </td>
                           </tr>
                           );

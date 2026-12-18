@@ -861,6 +861,25 @@ def relevar_cirugias(payload):
         out["session_token"] = fresh_session_token
     return out
 
+_OSER_TO_VARIAS = {"121": "MS", "122": "RO", "123": "PP", "124": "PC", "125": "CO"}
+_VARIAS_TO_OSER = {v: k for k, v in _OSER_TO_VARIAS.items()}
+
+
+def convert_code_for_obra_social(code: str, obra_social: str) -> str:
+    """Convierte códigos OSER (121xxxx..125xxxx) a Obras Sociales Varias (MSxxxx..COxxxx) y viceversa."""
+    c = str(code or "").strip().upper()
+    if not c:
+        return c
+    is_oser = "OSER" in (obra_social or "").upper()
+    if not is_oser:
+        if len(c) == 7 and c[:3] in _OSER_TO_VARIAS:
+            return _OSER_TO_VARIAS[c[:3]] + c[3:]
+    else:
+        if len(c) == 6 and c[:2] in _VARIAS_TO_OSER:
+            return _VARIAS_TO_OSER[c[:2]] + c[2:]
+    return c
+
+
 def transfer_aoter(payload):
     from playwright.sync_api import sync_playwright
 
@@ -992,10 +1011,42 @@ def transfer_aoter(payload):
                     page.evaluate('$("#solicitante").dropdown("set selected", "S518");')
                     page.wait_for_timeout(800)
 
-                    # 3. Ficha NUC y Horas (NUC solo si viene informado, sin usar DNI como fallback)
+                    # 3. Ficha NUC, Fecha de Orden y Horas (NUC solo si viene informado, sin usar DNI como fallback)
                     nuc = (surg.get("paciente_nuc") or "").strip()
                     if nuc:
                         page.locator('#nroNUC').fill(str(nuc))
+
+                    if fecha:
+                        fecha_orden_res = page.evaluate('''(isoDate) => {
+                            const parts = isoDate.split("-");
+                            const dmy = parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : isoDate;
+                            let el = document.querySelector("#fechaOrden, #fecha_orden, #fecha, input[name*='fecha' i][name*='orden' i]");
+                            if (!el) {
+                                const fields = document.querySelectorAll(".field");
+                                for (const f of fields) {
+                                    const lbl = f.querySelector("label");
+                                    const txt = (lbl ? lbl.innerText : "").toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+                                    if (txt.includes("FECHA DE ORDEN")) {
+                                        el = f.querySelector("input");
+                                        if (el) break;
+                                    }
+                                }
+                            }
+                            if (!el) return { found: false };
+                            const val = el.type === "date" ? isoDate : dmy;
+                            el.value = val;
+                            el.dispatchEvent(new Event("input", { bubbles: true }));
+                            el.dispatchEvent(new Event("change", { bubbles: true }));
+                            el.dispatchEvent(new Event("blur", { bubbles: true }));
+                            if (window.jQuery) {
+                                try { window.jQuery(el).trigger("change"); } catch (e) {}
+                            }
+                            return { found: true, value: val, id: el.id || el.name || "label" };
+                        }''', fecha)
+                        if fecha_orden_res and fecha_orden_res.get("found"):
+                            log(f"  Fecha de Orden configurada: {fecha_orden_res.get('value')} ({fecha_orden_res.get('id')})")
+                        else:
+                            log("  [Aviso] No se encontró el campo 'Fecha de Orden' en SGAPI.")
 
                     h_ini = surg.get("hora_inicio", "08:00")
                     h_fin = surg.get("hora_fin", "09:00")
@@ -1157,14 +1208,16 @@ def transfer_aoter(payload):
                         25: "IDI más Urgencia/Edad",
                     }
                     for p_idx, prest in enumerate(prestaciones):
-                        cod = prest.get("codigo")
+                        raw_cod = prest.get("codigo")
+                        cod = convert_code_for_obra_social(raw_cod, os_target)
                         pct = int(prest.get("porcentaje_especialista") or 100)
                         recargo_val = int(prest.get("recargo") or (pct if pct in (5, 20, 25, 30) else 0))
                         motivo_recargo = (prest.get("motivo_recargo") or motivos_por_pct.get(recargo_val, "")).strip()
                         if not cod:
                             continue
 
-                        log(f"    [{p_idx + 1}/{len(prestaciones)}] Ingresando código {cod}" + (f" (Recargo {recargo_val}% - {motivo_recargo})..." if recargo_val else "..."))
+                        conv_info = f" (convertido desde {raw_cod})" if str(raw_cod or "").strip().upper() != cod else ""
+                        log(f"    [{p_idx + 1}/{len(prestaciones)}] Ingresando código {cod}{conv_info}" + (f" (Recargo {recargo_val}% - {motivo_recargo})..." if recargo_val else "..."))
                         cod_elem = page.locator('#codPrestacion')
                         cod_elem.wait_for(state="visible", timeout=10000)
                         cod_elem.fill(str(cod))
@@ -1253,13 +1306,34 @@ def transfer_aoter(payload):
                     # 9. Guardar y Continuar a Vista Previa
                     log("  Abriendo vista previa del tríptico...")
                     page.locator('#botonContinuar').click()
-                    page.wait_for_timeout(2000)
 
-                    # Advertencia de ayudantía sin efector
-                    ayud_modal = page.locator('#modalAyudantiaSinEfector')
-                    if ayud_modal.is_visible():
-                        ayud_modal.locator('.button').filter(has_text="Continuar").click()
-                        page.wait_for_timeout(2500)
+                    # Polling breve para detectar vista previa o cartel de advertencia de ayudantía sin efector
+                    for _ in range(10):
+                        page.wait_for_timeout(500)
+                        if page.locator('#modalVistaPreviaTriptico').is_visible():
+                            break
+                        handled_warning = page.evaluate('''() => {
+                            const specific = document.querySelector("#modalAyudantiaSinEfector");
+                            const candidates = specific ? [specific] : Array.from(document.querySelectorAll(".ui.modal.visible, .modal.visible, .swal2-container"));
+                            for (const m of candidates) {
+                                const st = window.getComputedStyle(m);
+                                if (st.display === "none" || st.visibility === "hidden") continue;
+                                const txt = (m.innerText || "").toLowerCase();
+                                if (m.id === "modalAyudantiaSinEfector" || txt.includes("ayudant")) {
+                                    const btns = Array.from(m.querySelectorAll(".button, button, a.button"));
+                                    const okBtn = btns.find(b => /continuar|aceptar/i.test((b.innerText || "").trim()));
+                                    if (okBtn) {
+                                        okBtn.click();
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }''')
+                        if handled_warning:
+                            log("  Advertencia de ayudantes detectada; confirmando 'Continuar'...")
+                            page.wait_for_timeout(1500)
+                            break
 
                     # 10. Confirmación Final
                     modal_vp = page.locator('#modalVistaPreviaTriptico')
