@@ -1310,11 +1310,52 @@ def transfer_aoter(payload):
                     adjuntos = surg.get("adjuntos", [])
                     file_paths = [a.get("path") for a in adjuntos if a.get("path") and os.path.exists(a.get("path"))]
                     if file_paths:
-                        file_input = page.locator('input[type="file"]')
+                        abrir_btn = page.locator('#abrirAdjuntos')
+                        if abrir_btn.count() > 0 and abrir_btn.first.is_visible():
+                            abrir_btn.first.click()
+                            page.wait_for_timeout(300)
+
+                        file_input = page.locator('#amFileInput')
+                        if file_input.count() == 0:
+                            file_input = page.locator('input[type="file"]')
+
                         if file_input.count() > 0:
                             file_input.first.set_input_files(file_paths)
-                            log(f"  {len(file_paths)} archivo(s) adjunto(s) cargado(s).")
-                            page.wait_for_timeout(1000)
+                            try:
+                                page.wait_for_function(
+                                    "() => { const b = document.querySelector('#amBtnGuardar'); return b && !b.disabled; }",
+                                    timeout=5000,
+                                )
+                            except Exception:
+                                pass
+
+                            btn_guardar = page.locator('#amBtnGuardar')
+                            if btn_guardar.count() > 0 and btn_guardar.first.is_enabled():
+                                btn_guardar.first.click()
+                                page.wait_for_timeout(600)
+
+                            saved_count = page.evaluate('''() => {
+                                if (window.AdjuntosTriptico && typeof window.AdjuntosTriptico.getFiles === "function") {
+                                    return window.AdjuntosTriptico.getFiles().length;
+                                }
+                                const badge = document.querySelector('#adjBadge');
+                                return badge ? (parseInt(badge.innerText || '0', 10) || 0) : 0;
+                            }''')
+
+                            if saved_count > 0:
+                                log(f"  {saved_count} archivo(s) adjunto(s) cargado(s) y guardado(s) en SGAPI.")
+                            else:
+                                err_detail = page.evaluate('''() => {
+                                    const fl = document.querySelector('#amFileList');
+                                    const txt = fl ? (fl.innerText || '').trim() : '';
+                                    const closeBtn = document.querySelector('#amClose');
+                                    const overlay = document.querySelector('#amOverlay');
+                                    if (overlay && overlay.classList.contains('show') && closeBtn) closeBtn.click();
+                                    return txt;
+                                }''')
+                                log(f"  [ERROR] No se pudieron guardar los adjuntos en SGAPI (contador=0). Detalle: {err_detail or 'sin detalle'}")
+                        else:
+                            log("  [ERROR] No se encontró input[type='file'] para cargar adjuntos.")
 
                     # 9. Guardar y Continuar a Vista Previa
                     log("  Abriendo vista previa del tríptico...")
