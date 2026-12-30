@@ -15,7 +15,13 @@ import {
   TripticoPrestacion,
   TripticoAdjunto
 } from '../src/types/tripticos';
-import { AOTER_NOMENCLADOR, AOTER_NOMENCLADOR_MAP } from '../src/data/aoterNomenclador';
+import {
+  AOTER_NOMENCLADOR,
+  AOTER_NOMENCLADOR_MAP,
+  OSER_TO_AOTER_MAP,
+  resolveCodeForInsurance,
+  getPracticeDescription
+} from '../src/data/aoterNomenclador';
 import AOTER_OBRAS_SOCIALES from '../src/data/aoterObrasSociales.json';
 
 export const Tripticos: React.FC = () => {
@@ -99,8 +105,10 @@ export const Tripticos: React.FC = () => {
     }
     return AOTER_NOMENCLADOR.filter(item => {
       const codeMatch = item.codigo.toLowerCase().includes(query);
+      const aoterCode = (OSER_TO_AOTER_MAP[item.codigo] || '').toLowerCase();
+      const aoterMatch = aoterCode.includes(query);
       const textNorm = item.practica.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      return codeMatch || textNorm.includes(query);
+      return codeMatch || aoterMatch || textNorm.includes(query);
     }).slice(0, 80);
   }, [practicePickerSearch]);
 
@@ -515,6 +523,16 @@ export const Tripticos: React.FC = () => {
         const gaNuc = (ga.paciente_nuc || '').trim();
         const panelNuc = (patient?.nuc || '').trim();
 
+        const finalObraSocial = patient?.insurance_name || ga.obra_social || 'OSER';
+        const mappedPrestaciones = (ga.prestaciones || []).map(p => {
+          const mappedCode = resolveCodeForInsurance(p.codigo, finalObraSocial);
+          return {
+            ...p,
+            codigo: mappedCode,
+            descripcion: p.descripcion || getPracticeDescription(mappedCode) || p.descripcion
+          };
+        });
+
         return {
           ...ga,
           surgery_id: matched?.id || undefined,
@@ -525,7 +543,8 @@ export const Tripticos: React.FC = () => {
           paciente_nuc_source: gaNuc ? 'globalapp' : panelNuc ? 'panel' : 'custom',
           paciente_fecha_nacimiento: patient?.birth_date || ga.paciente_fecha_nacimiento || undefined,
           paciente_sexo: patient?.sexo || ga.paciente_sexo || undefined,
-          obra_social: patient?.insurance_name || ga.obra_social || 'OSER',
+          obra_social: finalObraSocial,
+          prestaciones: mappedPrestaciones,
           especialista_matricula: doc?.license_number || ga.especialista_matricula || '',
           matched_panel: !!matched,
           selected: false,
@@ -830,10 +849,11 @@ export const Tripticos: React.FC = () => {
     pctEsp: number = 100,
     pctAyu: number = 100
   ) => {
-    const newCod = cod || '1240704';
-    const newDesc = desc || AOTER_NOMENCLADOR_MAP[newCod] || 'Práctica Nomenclada AOTER';
+    const targetSurgery = cirugias.find(c => c.id === surgeryId);
+    const resolvedCod = resolveCodeForInsurance(cod || '1240704', targetSurgery?.obra_social);
+    const newDesc = desc || getPracticeDescription(resolvedCod) || 'Práctica Nomenclada AOTER';
     const newPr: TripticoPrestacion = {
-      codigo: newCod,
+      codigo: resolvedCod,
       descripcion: newDesc,
       porcentaje_especialista: pctEsp,
       porcentaje_ayudante_1: pctAyu,
@@ -891,8 +911,11 @@ export const Tripticos: React.FC = () => {
           const updated = [...(c.prestaciones || [])];
           if (updated[index]) {
             updated[index] = { ...updated[index], [field]: value };
-            if (field === 'codigo' && AOTER_NOMENCLADOR_MAP[value]) {
-              updated[index].descripcion = AOTER_NOMENCLADOR_MAP[value];
+            if (field === 'codigo') {
+              const resolvedDesc = getPracticeDescription(value);
+              if (resolvedDesc) {
+                updated[index].descripcion = resolvedDesc;
+              }
             }
           }
           return { ...c, prestaciones: updated };
@@ -906,8 +929,11 @@ export const Tripticos: React.FC = () => {
         const updated = [...(prev.prestaciones || [])];
         if (updated[index]) {
           updated[index] = { ...updated[index], [field]: value };
-          if (field === 'codigo' && AOTER_NOMENCLADOR_MAP[value]) {
-            updated[index].descripcion = AOTER_NOMENCLADOR_MAP[value];
+          if (field === 'codigo') {
+            const resolvedDesc = getPracticeDescription(value);
+            if (resolvedDesc) {
+              updated[index].descripcion = resolvedDesc;
+            }
           }
         }
         return { ...prev, prestaciones: updated };
@@ -923,6 +949,14 @@ export const Tripticos: React.FC = () => {
           const updated = { ...c, [field]: value };
           if (field === 'obra_social') {
             updated.convenio = value;
+            updated.prestaciones = (c.prestaciones || []).map(p => {
+              const mappedCode = resolveCodeForInsurance(p.codigo, value);
+              return {
+                ...p,
+                codigo: mappedCode,
+                descripcion: p.descripcion || getPracticeDescription(mappedCode) || p.descripcion
+              };
+            });
           }
           return updated;
         }
@@ -2435,7 +2469,15 @@ export const Tripticos: React.FC = () => {
                         onChange={e => {
                           const val = e.target.value;
                           handleUpdateSurgeryField(selectedItemForDetail.id, 'obra_social', val);
-                          setSelectedItemForDetail({ ...selectedItemForDetail, obra_social: val, convenio: val });
+                          setSelectedItemForDetail((prev: any) => ({
+                            ...prev,
+                            obra_social: val,
+                            convenio: val,
+                            prestaciones: (prev.prestaciones || []).map((p: any) => ({
+                              ...p,
+                              codigo: resolveCodeForInsurance(p.codigo, val)
+                            }))
+                          }));
                         }}
                         className="mt-0.5 w-full text-[11px] bg-white border border-slate-300 rounded px-1.5 py-0.5 font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-teal-500 cursor-pointer"
                       >
@@ -2835,13 +2877,16 @@ export const Tripticos: React.FC = () => {
                     <p className="text-[11px] text-slate-400 mt-1">Probá con el número de código o términos clave (cadera, fémur, clavo, prótesis).</p>
                   </div>
                 ) : (
-                  filteredAoterPractices.map(item => (
+                  filteredAoterPractices.map(item => {
+                    const targetSurgery = cirugias.find(c => c.id === practicePickerSurgeryId);
+                    const displayCode = resolveCodeForInsurance(item.codigo, targetSurgery?.obra_social);
+                    return (
                     <div
                       key={item.codigo}
                       onClick={() => {
                         handleAddPractice(
                           practicePickerSurgeryId,
-                          item.codigo,
+                          displayCode,
                           item.practica,
                           practicePickerEspPct,
                           practicePickerAyuPct
@@ -2853,7 +2898,7 @@ export const Tripticos: React.FC = () => {
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 mb-0.5">
                           <span className="font-mono font-bold text-xs text-teal-800 bg-teal-100/80 px-2 py-0.5 rounded border border-teal-200">
-                            {item.codigo}
+                            {displayCode}
                           </span>
                         </div>
                         <p className="text-xs text-slate-700 leading-snug line-clamp-2 group-hover:text-teal-950 font-medium">
@@ -2871,7 +2916,8 @@ export const Tripticos: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
 

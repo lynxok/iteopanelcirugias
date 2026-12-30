@@ -1,4 +1,6 @@
 // Catálogo Oficial AOTER Completo
+import nomencladorMapping from './nomenclador_mapping.json';
+
 export interface AoterNomencladorItem {
   codigo: string;
   practica: string;
@@ -2686,3 +2688,61 @@ export const AOTER_NOMENCLADOR: AoterNomencladorItem[] = [
 export const AOTER_NOMENCLADOR_MAP: Record<string, string> = Object.fromEntries(
   AOTER_NOMENCLADOR.map(item => [item.codigo, item.practica])
 );
+
+const rawMapping: Record<string, string> = (nomencladorMapping as any).mapping || {};
+const rawDescriptions: Record<string, string> = (nomencladorMapping as any).descriptions || {};
+
+export const OSER_TO_AOTER_MAP: Record<string, string> = {};
+export const AOTER_TO_OSER_MAP: Record<string, string> = {};
+
+for (const [key, val] of Object.entries(rawMapping)) {
+  if (/^12\d/.test(key)) {
+    const cleanOser = key.replace(/\./g, '');
+    OSER_TO_AOTER_MAP[key] = val;
+    OSER_TO_AOTER_MAP[cleanOser] = val;
+    if (!AOTER_TO_OSER_MAP[val]) {
+      AOTER_TO_OSER_MAP[val] = cleanOser;
+    }
+    const cleanAoter = val.replace(/\./g, '');
+    if (!AOTER_TO_OSER_MAP[cleanAoter]) {
+      AOTER_TO_OSER_MAP[cleanAoter] = cleanOser;
+    }
+  }
+}
+
+export function isOserInsurance(obraSocial?: string): boolean {
+  const norm = (obraSocial || '').toUpperCase();
+  return norm.includes('OSER') || norm.includes('IOSPER');
+}
+
+export function resolveCodeForInsurance(codigo: string, obraSocial?: string): string {
+  const trimmed = (codigo || '').trim().toUpperCase();
+  if (!trimmed) return trimmed;
+  if (trimmed === '340907') return trimmed;
+
+  const clean = trimmed.replace(/\./g, '');
+  if (isOserInsurance(obraSocial)) {
+    if (AOTER_TO_OSER_MAP[trimmed]) return AOTER_TO_OSER_MAP[trimmed];
+    if (AOTER_TO_OSER_MAP[clean]) return AOTER_TO_OSER_MAP[clean];
+    if (/^12\d{5}$/.test(clean)) return clean;
+    return trimmed;
+  }
+
+  if (OSER_TO_AOTER_MAP[trimmed]) return OSER_TO_AOTER_MAP[trimmed];
+  if (OSER_TO_AOTER_MAP[clean]) return OSER_TO_AOTER_MAP[clean];
+  return trimmed;
+}
+
+export function getPracticeDescription(codigo: string): string | undefined {
+  const trimmed = (codigo || '').trim().toUpperCase();
+  if (!trimmed) return undefined;
+  const clean = trimmed.replace(/\./g, '');
+  return (
+    AOTER_NOMENCLADOR_MAP[trimmed] ||
+    AOTER_NOMENCLADOR_MAP[clean] ||
+    (AOTER_TO_OSER_MAP[trimmed] ? AOTER_NOMENCLADOR_MAP[AOTER_TO_OSER_MAP[trimmed]] : undefined) ||
+    (AOTER_TO_OSER_MAP[clean] ? AOTER_NOMENCLADOR_MAP[AOTER_TO_OSER_MAP[clean]] : undefined) ||
+    rawDescriptions[trimmed] ||
+    rawDescriptions[clean]
+  );
+}
