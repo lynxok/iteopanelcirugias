@@ -867,7 +867,7 @@ _VARIAS_TO_OSER = {v: k for k, v in _OSER_TO_VARIAS.items()}
 
 def convert_code_for_obra_social(code: str, obra_social: str) -> str:
     """Convierte códigos OSER (121xxxx..125xxxx) a Obras Sociales Varias (MSxxxx..COxxxx) y viceversa."""
-    c = str(code or "").strip().upper()
+    c = str(code or "").strip().upper().replace(".", "")
     if not c:
         return c
     is_oser = "OSER" in (obra_social or "").upper()
@@ -1259,18 +1259,96 @@ def transfer_aoter(payload):
                             page.wait_for_timeout(500)
 
                     # 6.b Asignar Efectores Ayudantes en todas las líneas de la tabla
-                    ayu1_mat = surg.get("ayudante_1_matricula")
-                    ayu2_mat = surg.get("ayudante_2_matricula")
-                    if ayu1_mat or ayu2_mat:
-                        log(f"  Asignando ayudantes: Ayu 1={ayu1_mat}, Ayu 2={ayu2_mat} en todas las prestaciones...")
-                        page.evaluate('''(data) => {
-                            if (data.ayu1) {
-                                $("[id^='PEfector'][id$='_2']").dropdown("set selected", String(data.ayu1));
-                            }
-                            if (data.ayu2) {
-                                $("[id^='PEfector'][id$='_3']").dropdown("set selected", String(data.ayu2));
-                            }
-                        }''', {"ayu1": ayu1_mat, "ayu2": ayu2_mat})
+                    ayu1_mat = str(surg.get("ayudante_1_matricula") or "").strip()
+                    ayu1_nom = str(surg.get("ayudante_1_nombre") or "").strip()
+                    ayu2_mat = str(surg.get("ayudante_2_matricula") or "").strip()
+                    ayu2_nom = str(surg.get("ayudante_2_nombre") or "").strip()
+                    if ayu1_mat or ayu1_nom or ayu2_mat or ayu2_nom:
+                        log(f"  Asignando ayudantes: Ayu 1={ayu1_mat or ayu1_nom} ({ayu1_nom}), Ayu 2={ayu2_mat or ayu2_nom} ({ayu2_nom})...")
+                        ayu_res = page.evaluate('''(data) => {
+                            const norm = (s) => (s || "")
+                                .toUpperCase()
+                                .normalize("NFD")
+                                .replace(/[\\u0300-\\u036f]/g, "")
+                                .replace(/[^A-Z0-9\\s]/g, " ")
+                                .replace(/\\s+/g, " ")
+                                .trim();
+
+                            const assignEfector = (suffix, mat, nom) => {
+                                const els = Array.from(document.querySelectorAll("[id^='PEfector'][id$='" + suffix + "']"));
+                                let assigned = 0;
+                                const cleanMat = String(mat || "").trim();
+                                const cleanMatNoZero = cleanMat.replace(/^0+/, "");
+                                const nomTokens = norm(nom).split(" ").filter(t => t.length >= 3);
+
+                                els.forEach(el => {
+                                    const sel = el.tagName === "SELECT" ? el : el.querySelector("select");
+                                    const dd = el.closest(".ui.dropdown") || el;
+                                    let matchedVal = "";
+
+                                    if (sel && sel.options) {
+                                        const opts = Array.from(sel.options);
+                                        if (cleanMat) {
+                                            const byMat = opts.find(o => {
+                                                const v = String(o.value || "").trim();
+                                                const t = String(o.text || "").trim();
+                                                return v === cleanMat || (cleanMatNoZero && v.replace(/^0+/, "") === cleanMatNoZero) || t.includes(cleanMat);
+                                            });
+                                            if (byMat) matchedVal = byMat.value;
+                                        }
+                                        if (!matchedVal && nomTokens.length > 0) {
+                                            const byNom = opts.find(o => {
+                                                const tNorm = norm(o.text);
+                                                return nomTokens.every(tok => tNorm.includes(tok));
+                                            }) || (nomTokens.length >= 2 ? opts.find(o => {
+                                                const tNorm = norm(o.text);
+                                                return tNorm.includes(nomTokens[0]) && tNorm.includes(nomTokens[1]);
+                                            }) : null);
+                                            if (byNom) matchedVal = byNom.value;
+                                        }
+                                    }
+
+                                    if (!matchedVal && dd) {
+                                        const items = Array.from(dd.querySelectorAll(".menu .item"));
+                                        if (cleanMat) {
+                                            const byMat = items.find(it => {
+                                                const v = String(it.getAttribute("data-value") || "").trim();
+                                                const t = String(it.textContent || "").trim();
+                                                return v === cleanMat || (cleanMatNoZero && v.replace(/^0+/, "") === cleanMatNoZero) || t.includes(cleanMat);
+                                            });
+                                            if (byMat) matchedVal = byMat.getAttribute("data-value") || "";
+                                        }
+                                        if (!matchedVal && nomTokens.length > 0) {
+                                            const byNom = items.find(it => {
+                                                const tNorm = norm(it.textContent);
+                                                return nomTokens.every(tok => tNorm.includes(tok));
+                                            }) || (nomTokens.length >= 2 ? items.find(it => {
+                                                const tNorm = norm(it.textContent);
+                                                return tNorm.includes(nomTokens[0]) && tNorm.includes(nomTokens[1]);
+                                            }) : null);
+                                            if (byNom) matchedVal = byNom.getAttribute("data-value") || "";
+                                        }
+                                    }
+
+                                    if (matchedVal) {
+                                        if (typeof $ !== "undefined" && dd) {
+                                            $(dd).dropdown("set selected", String(matchedVal));
+                                        }
+                                        if (sel) {
+                                            sel.value = String(matchedVal);
+                                            sel.dispatchEvent(new Event("change", { bubbles: true }));
+                                        }
+                                        assigned++;
+                                    }
+                                });
+                                return { assigned, total: els.length };
+                            };
+
+                            const r1 = (data.ayu1_mat || data.ayu1_nom) ? assignEfector("_2", data.ayu1_mat, data.ayu1_nom) : { assigned: 0, total: 0 };
+                            const r2 = (data.ayu2_mat || data.ayu2_nom) ? assignEfector("_3", data.ayu2_mat, data.ayu2_nom) : { assigned: 0, total: 0 };
+                            return { r1, r2 };
+                        }''', {"ayu1_mat": ayu1_mat, "ayu1_nom": ayu1_nom, "ayu2_mat": ayu2_mat, "ayu2_nom": ayu2_nom})
+                        log(f"  Resultado ayudantes -> Ayu 1: {ayu_res.get('r1')}, Ayu 2: {ayu_res.get('r2')}")
                         page.wait_for_timeout(800)
 
                     # 7. Protocolo Operatorio (con constancia de Anestesista si existe)

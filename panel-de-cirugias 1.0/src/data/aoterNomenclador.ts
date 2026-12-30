@@ -2698,12 +2698,12 @@ export const AOTER_TO_OSER_MAP: Record<string, string> = {};
 for (const [key, val] of Object.entries(rawMapping)) {
   if (/^12\d/.test(key)) {
     const cleanOser = key.replace(/\./g, '');
-    OSER_TO_AOTER_MAP[key] = val;
-    OSER_TO_AOTER_MAP[cleanOser] = val;
+    const cleanAoter = val.replace(/\./g, '');
+    OSER_TO_AOTER_MAP[key] = cleanAoter;
+    OSER_TO_AOTER_MAP[cleanOser] = cleanAoter;
     if (!AOTER_TO_OSER_MAP[val]) {
       AOTER_TO_OSER_MAP[val] = cleanOser;
     }
-    const cleanAoter = val.replace(/\./g, '');
     if (!AOTER_TO_OSER_MAP[cleanAoter]) {
       AOTER_TO_OSER_MAP[cleanAoter] = cleanOser;
     }
@@ -2730,7 +2730,7 @@ export function resolveCodeForInsurance(codigo: string, obraSocial?: string): st
 
   if (OSER_TO_AOTER_MAP[trimmed]) return OSER_TO_AOTER_MAP[trimmed];
   if (OSER_TO_AOTER_MAP[clean]) return OSER_TO_AOTER_MAP[clean];
-  return trimmed;
+  return clean;
 }
 
 export function getPracticeDescription(codigo: string): string | undefined {
