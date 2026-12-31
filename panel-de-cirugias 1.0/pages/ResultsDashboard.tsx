@@ -342,6 +342,13 @@ const calculateRoundedPercentages = (
     }));
 };
 
+const isActiveScheduledFromToday = (s: any, todayStart: Date): boolean => {
+    if (s.status === 'completed' || s.status === 'suspended' || s.status === 'cancelled') return false;
+    if (!s.surgery_date) return false;
+    const sDate = parseLocalDate(s.surgery_date);
+    return !!sDate && sDate >= todayStart;
+};
+
 const calculateDashboardMetrics = (
     surgeries: any[],
     ors: any[],
@@ -364,12 +371,14 @@ const calculateDashboardMetrics = (
     });
 
     const total = filteredSurgeries.length;
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
     const completedList = filteredSurgeries.filter((s: any) => s.status === 'completed');
     const completedCount = completedList.length;
     const suspendedCount = filteredSurgeries.filter((s: any) => s.status === 'suspended').length;
     const cancelledCount = filteredSurgeries.filter((s: any) => s.status === 'cancelled').length;
-    const activeScheduledList = filteredSurgeries.filter((s: any) => s.status !== 'completed' && s.status !== 'suspended' && s.status !== 'cancelled');
-    const effectiveExpectedCount = filteredSurgeries.filter((s: any) => s.status !== 'suspended' && s.status !== 'cancelled').length;
+    const activeScheduledList = filteredSurgeries.filter((s: any) => isActiveScheduledFromToday(s, todayStart));
+    const effectiveExpectedCount = completedCount + activeScheduledList.length;
 
     const suspRate = total > 0 ? (suspendedCount / total) * 100 : 0;
 
@@ -2000,7 +2009,7 @@ const ResultsDashboard: React.FC = () => {
                                             setVolumeModalOpen(true);
                                         }}
                                         className="p-2 rounded-xl hover:bg-sky-50 border border-transparent hover:border-sky-200 cursor-pointer transition-all group active:scale-95 flex flex-col items-center justify-center"
-                                        title="Hacer clic para ver las cirugías efectivas esperadas (realizadas + programadas en agenda, sin suspendidas)"
+                                        title="Hacer clic para ver las cirugías efectivas esperadas (realizadas + programadas activas de hoy en adelante, sin suspendidas ni vencidas)"
                                     >
                                         <p className="text-[10px] text-slate-400 group-hover:text-sky-700 uppercase font-bold tracking-tight flex items-center justify-center gap-1">
                                             Efectivas Esperadas
@@ -2840,8 +2849,10 @@ const ResultsDashboard: React.FC = () => {
             {/* Modal: Desglose de Cirugías Contempladas y Diferencia (Planificadas vs Realizadas) */}
             {volumeModalOpen && (() => {
                 const allSurgeries = card1Data.surgeries || currentPeriodSurgeries || [];
+                const todayStart = new Date();
+                todayStart.setHours(0, 0, 0, 0);
                 const completedSurgeries = allSurgeries.filter((s: any) => s.status === 'completed');
-                const effectiveSurgeries = allSurgeries.filter((s: any) => s.status !== 'suspended' && s.status !== 'cancelled');
+                const effectiveSurgeries = allSurgeries.filter((s: any) => s.status === 'completed' || isActiveScheduledFromToday(s, todayStart));
                 const differenceSurgeries = allSurgeries.filter((s: any) => s.status !== 'completed');
                 const suspendedCount = differenceSurgeries.filter((s: any) => s.status === 'suspended').length;
                 const scheduledPendingCount = differenceSurgeries.filter((s: any) => s.status === 'scheduled').length;
@@ -2997,7 +3008,7 @@ const ResultsDashboard: React.FC = () => {
                                     <div className="flex items-center gap-2">
                                         <span className="material-symbols-outlined text-sky-600 text-base shrink-0">verified</span>
                                         <span>
-                                            Proyección de <strong>{effectiveSurgeries.length} cirugías</strong> que deberían completarse en el período (excluye suspendidas y canceladas).
+                                            Proyección de <strong>{effectiveSurgeries.length} cirugías</strong> que deberían completarse en el período (realizadas + programadas activas de hoy en adelante; excluye suspendidas, canceladas y vencidas sin cerrar).
                                         </span>
                                     </div>
                                     <div className="flex items-center gap-2 text-[11px]">
